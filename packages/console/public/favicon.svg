@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Durable message broker</title>
+  <rect width="64" height="64" rx="14" fill="#14233b"/>
+  <!-- append-only log segments (Kafka-style) -->
+  <g fill="#3b5b8f">
+    <rect x="9" y="14" width="46" height="8" rx="4"/>
+    <rect x="9" y="42" width="46" height="8" rx="4"/>
+  </g>
+  <!-- queue with a message in flight (RabbitMQ-style) -->
+  <rect x="9" y="26" width="46" height="12" rx="6" fill="#1f5fbf"/>
+  <rect x="33" y="22" width="20" height="20" rx="6" fill="#ff8a3d"/>
+  <path d="M38 28l5 4-5 4" fill="none" stroke="#14233b" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

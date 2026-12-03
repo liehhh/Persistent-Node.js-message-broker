@@ -40,6 +40,11 @@ export interface ObserverOptions {
   readonly maxEvents?: number;
   readonly maxAgeMs?: number;
   readonly demoControlsUrl?: string;
+  /**
+   * Queues that belong to a private integration. Their copies still count in every aggregate (counters, gauges,
+   * rates) but never appear in the queue list, the connection list or the activity timeline, which are public.
+   */
+  readonly privateQueues?: ReadonlySet<string>;
 }
 
 /** What the observer needs from the running broker. */
@@ -89,6 +94,8 @@ export class BrokerObserver implements ServerObserver {
   // Connection labels. Labels outlive their connection briefly so a late completion still names its worker.
   readonly #connections = new Map<string, ConnectionRecord>();
   readonly #labels = new Map<string, string>();
+  /** Connections that were granted a delivery of a private queue. Hidden from the public connection list and timeline. */
+  readonly #privateConsumers = new Set<string>();
   #nextLabel = 1;
 
   #cache: { at: number; snapshot: Snapshot } | undefined;
@@ -132,6 +139,7 @@ export class BrokerObserver implements ServerObserver {
   published(event: { messageId: string; queues: readonly string[] }): void {
     this.#publishes++;
     this.#publishedCopies += event.queues.length;
+    if (this.#allPrivate(event.queues)) return this.#changed();
     this.#record("publish", { queues: event.queues, messageId: event.messageId });
   }
 
@@ -143,16 +151,22 @@ export class BrokerObserver implements ServerObserver {
       conn.claims++;
       conn.lastClaimAt = performance.now();
     }
+    if (this.#isPrivate(event.queue)) {
+      this.#privateConsumers.add(event.consumer);
+      return this.#changed();
+    }
     this.#record("claim", { queues: [event.queue], messageId: event.messageId, deliveryId: event.deliveryId, attempt: event.attempt, redelivered: event.redelivered, connection: this.#label(event.consumer) });
   }
 
   requeued(event: { queue: string; messageId: string; deliveryId: string; consumer: string }): void {
     this.#requeuedCopies++;
+    if (this.#isPrivate(event.queue)) return this.#changed();
     this.#record("requeue", { queues: [event.queue], messageId: event.messageId, deliveryId: event.deliveryId, connection: this.#label(event.consumer) });
   }
 
   completed(event: { queue: string; messageId: string; deliveryId: string; consumer: string }): void {
     this.#completedCopies++;
+    if (this.#isPrivate(event.queue)) return this.#changed();
     this.#record("complete", { queues: [event.queue], messageId: event.messageId, deliveryId: event.deliveryId, connection: this.#label(event.consumer) });
   }
 
@@ -178,6 +192,7 @@ export class BrokerObserver implements ServerObserver {
   connectionClosed(consumer: string): void {
     const record = this.#connections.get(consumer);
     this.#connections.delete(consumer);
+    if (this.#privateConsumers.delete(consumer)) return this.#changed();
     // Keep the label of a closed connection for a while, bounded, so late completions still name it.
     if (this.#labels.size - this.#connections.size > CLOSED_LABELS_KEPT) {
       for (const key of this.#labels.keys()) {
@@ -219,6 +234,14 @@ export class BrokerObserver implements ServerObserver {
   }
 
   // --- internals ------------------------------------------------------------------------------
+
+  #isPrivate(queue: string): boolean {
+    return this.#options.privateQueues?.has(queue) ?? false;
+  }
+
+  #allPrivate(queues: readonly string[]): boolean {
+    return queues.length > 0 && queues.every((q) => this.#isPrivate(q));
+  }
 
   #label(consumer: string): string {
     let label = this.#labels.get(consumer);
@@ -303,7 +326,7 @@ export class BrokerObserver implements ServerObserver {
     });
     queues.sort((a, b) => a.name.localeCompare(b.name));
 
-    const connections: ConnectionView[] = [...this.#connections].map(([consumer, c]) => {
+    const connections: ConnectionView[] = [...this.#connections].filter(([consumer]) => !this.#privateConsumers.has(consumer)).map(([consumer, c]) => {
       const held = inspection?.consumers.get(consumer);
       return {
         id: c.id,
@@ -333,7 +356,7 @@ export class BrokerObserver implements ServerObserver {
       completingCopies: completing,
       outstandingCopies: ready + inFlight + completing,
       retainedPayloadBytes: inspection?.usage.retainedPayloadBytes ?? 0,
-      connections: connections.length,
+      connections: this.#connections.size,
     };
     const totals: Totals = {
       publishes: this.#publishes,
@@ -370,7 +393,7 @@ export class BrokerObserver implements ServerObserver {
       gauges,
       rates,
       confirmLatency: this.#options.mode === "durable" ? { count: this.#confirmCount, sumSeconds: this.#confirmSumSeconds } : null,
-      queues,
+      queues: queues.filter((q) => !this.#isPrivate(q.name)),
       connections,
       timeline: this.#meta(),
     };

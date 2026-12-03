@@ -259,6 +259,8 @@ The existing checks use the configured origin: requests for any other `Host` get
 
 **Railway dashboard actions.** (1) Create a service from this repository and set the build and start commands above. (2) Add a **Volume** to the service and mount it at `/data/broker` (without it the journal is lost on every deploy). (3) Under Settings → Networking, generate a public domain, then set `PUBLIC_ORIGIN` to `https://<that domain>` (or rely on `RAILWAY_PUBLIC_DOMAIN`, which Railway sets once a domain exists). (4) Optionally set the health check path to `/healthz`. (5) Use a Node version of at least 22.18 (the repository pins 24 in `.nvmrc`). Run **one replica**: the journal directory is owned by a single process (see "Ownership lock").
 
+**Private job API.** Setting `INTERVIEWER_PRODUCER_TOKEN` and `INTERVIEWER_WORKER_TOKEN` also enables a private HTTPS API (`/api/v1/jobs`, `/jobs/claim`, `/jobs/ack`) over one durable queue for an external application. Without them nothing changes. See `docs/interviewer-api.md`.
+
 ## Crash verification
 
 `pnpm verify:recovery` runs one end-to-end crash scenario against a real durable broker through the production TCP interface and SDK, in about ten seconds, and exits nonzero if recovery is wrong. The broker, a producer and the workers are separate OS processes on a temporary data directory (kept only if the run fails). The verifier process stays alive outside everything it kills and keeps the only record of what happened, built from SDK responses and its own routing table. It never reads the journal or the recovery code, so a recovery bug cannot also corrupt the expectation.

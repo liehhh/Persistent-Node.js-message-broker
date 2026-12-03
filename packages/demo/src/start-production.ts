@@ -14,6 +14,8 @@
 //                        https://$RAILWAY_PUBLIC_DOMAIN. Without it only loopback Host names are accepted.
 //   BROKER_PORT          loopback TCP port for the broker protocol. Default 7070.
 //   DEMO_LANES, DEMO_MAX_PAYLOAD_BYTES, DEMO_RUN_IDLE_SECONDS   visitor limits (defaults 4, 2048, 120).
+//   INTERVIEWER_PRODUCER_TOKEN, INTERVIEWER_WORKER_TOKEN        enable the private job API at /api/v1 (docs/interviewer-api.md).
+//   INTERVIEWER_LEASE_SECONDS, INTERVIEWER_MAX_LEASES           its lease length (default 900) and lease bound (default 16).
 import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,7 +55,8 @@ process.env["BROKER_PORT"] ||= "7070";
 process.env["BROKER_DATA_DIR"] = dataDir;
 process.env["BROKER_MANAGEMENT_HOST"] = "0.0.0.0";
 process.env["BROKER_MANAGEMENT_PORT"] = port;
-process.env["BROKER_MANAGEMENT_PLUGIN"] = fileURLToPath(new URL("./visitor/plugin.ts", import.meta.url));
+process.env["BROKER_MANAGEMENT_PLUGIN"] = fileURLToPath(new URL("./production-plugin.ts", import.meta.url));
+process.env["BROKER_PRIVATE_QUEUES"] ||= "interviewer-ai"; // counted in aggregates, hidden from the public queue list, connection list and activity feed
 if (publicOrigin) process.env["BROKER_MANAGEMENT_PUBLIC_ORIGIN"] = publicOrigin;
 else console.warn("start-production: WARNING no PUBLIC_ORIGIN (or RAILWAY_PUBLIC_DOMAIN): browsers using a public hostname will get 421. Set PUBLIC_ORIGIN.");
 

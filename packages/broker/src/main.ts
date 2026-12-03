@@ -144,6 +144,8 @@ const timelineMaxAgeMs =
 const demoControlsUrl = values["demo-controls-url"];
 const managementPlugin = values["management-plugin"] ?? process.env["BROKER_MANAGEMENT_PLUGIN"];
 const managementPublicOrigin = values["management-public-origin"] ?? process.env["BROKER_MANAGEMENT_PUBLIC_ORIGIN"];
+// Queues of a private integration: counted in aggregates, hidden from the public queue list, connection list and timeline.
+const privateQueues = new Set((process.env["BROKER_PRIVATE_QUEUES"] ?? "").split(",").map((q) => q.trim()).filter((q) => q.length > 0));
 
 let journal: Journal | undefined;
 if (dataDir !== undefined) {
@@ -186,6 +188,7 @@ const observer =
         ...(r0 === undefined ? {} : { recovered: { generation: r0.generation, records: r0.records, messages: r0.messages, copies: r0.copies, payloadBytes: r0.payloadBytes } }),
         maxEvents: timelineMaxEvents,
         maxAgeMs: timelineMaxAgeMs,
+        privateQueues,
         ...(demoControlsUrl === undefined ? {} : { demoControlsUrl }),
       });
 
