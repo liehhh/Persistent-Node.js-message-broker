@@ -1,0 +1,14 @@
+{
+  "name": "@broker/demo",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "produce": "node src/producer.ts",
+    "worker": "node src/worker.ts",
+    "demo": "node src/run-demo.ts",
+    "test": "node --test \"test/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json"
+  }
+}

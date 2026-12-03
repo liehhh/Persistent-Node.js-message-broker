@@ -1,0 +1,20 @@
+{
+  "name": "broker-workspace",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r --if-present typecheck",
+    "build": "pnpm -r --if-present build",
+    "test": "pnpm -r --if-present test",
+    "demo": "pnpm --filter @broker/demo demo",
+    "broker": "pnpm --filter @broker/broker start",
+    "console": "pnpm --filter @broker/console dev"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}
