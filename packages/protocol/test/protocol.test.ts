@@ -7,8 +7,12 @@ import {
   MAX_FRAME_BYTES,
   MAX_NAME_BYTES,
   MAX_PAYLOAD_BYTES,
+  parseClientFrame,
   parseRequestFrame,
   parseResponseFrame,
+  parseServerFrame,
+  PING_FRAME,
+  PONG_FRAME,
   payloadToBase64,
 } from "../src/index.ts";
 
@@ -188,4 +192,27 @@ test("response parsing accepts valid shapes and rejects unexpected ones", () => 
     assert.equal(parseResponseFrame(frame(bad)).ok, false, JSON.stringify(bad));
   }
   assert.equal(parseResponseFrame(Buffer.from("nope")).ok, false);
+});
+
+test("heartbeat frames are separate from requests and responses", () => {
+  assert.deepEqual(parseClientFrame(PONG_FRAME.subarray(0, -1)), { kind: "pong" });
+  assert.deepEqual(parseServerFrame(PING_FRAME.subarray(0, -1)), { kind: "ping" });
+
+  // A ping is not a response and a pong is not a request, and neither carries an id.
+  assert.equal(parseResponseFrame(PING_FRAME.subarray(0, -1)).ok, false);
+  assert.equal(parseRequestFrame(PONG_FRAME.subarray(0, -1)).ok, false);
+
+  // Anything else that mentions "heartbeat" is rejected rather than treated as liveness.
+  for (const bad of [{ v: 1, heartbeat: "ping" }, { v: 1, heartbeat: "pong", id: "1" }, { v: 2, heartbeat: "pong" }, { v: 1, heartbeat: 1 }]) {
+    const client = parseClientFrame(frame(bad));
+    assert.ok(client.kind === "request" && !client.ok, JSON.stringify(bad));
+  }
+  assert.equal(parseServerFrame(frame({ v: 1, heartbeat: "pong" })).kind, "invalid");
+  assert.equal(parseServerFrame(frame({ v: 1, heartbeat: "ping", extra: 1 })).kind, "invalid");
+
+  // Ordinary traffic still parses through the same entry points.
+  const request = parseClientFrame(frame({ v: 1, id: "1", op: "claim", queue: "q" }));
+  assert.ok(request.kind === "request" && request.ok);
+  const response = parseServerFrame(frame({ v: 1, id: "1", ok: true, result: { kind: "empty" } }));
+  assert.equal(response.kind, "response");
 });

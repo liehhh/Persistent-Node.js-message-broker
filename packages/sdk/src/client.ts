@@ -4,8 +4,9 @@ import {
   FrameDecoder,
   MAX_FRAME_BYTES,
   MAX_NAME_BYTES,
-  parseResponseFrame,
+  parseServerFrame,
   payloadFromBase64,
+  PONG_FRAME,
   type ErrorCode,
   type RejectReason,
   type Request,
@@ -144,6 +145,8 @@ export class BrokerClient {
   readonly #waiting: PendingRequest[] = [];
   #nextId = 1;
   #awaitingDrain = false;
+  /** A pong is written but not yet flushed. At most one is ever pending, so pings cannot pile up behind a blocked write. */
+  #pongPending = false;
   #socketError: Error | undefined;
   #failure: { reason: string; cause: unknown } | undefined;
 
@@ -297,8 +300,14 @@ export class BrokerClient {
     const batch = this.#decoder.push(chunk);
     for (const frame of batch.frames) {
       if (this.#failure !== undefined) return;
-      const parsed = parseResponseFrame(frame);
-      if (!parsed.ok) return this.#fail("protocol violation", new Error("unparseable response frame"));
+      const parsed = parseServerFrame(frame);
+      if (parsed.kind === "invalid") return this.#fail("protocol violation", new Error("unparseable response frame"));
+      if (parsed.kind === "ping") {
+        // Answered here, automatically, whether or not requests are pending or the caller is busy
+        // with a long job. Heartbeats never touch request state, so they cannot settle anything.
+        this.#answerPing();
+        continue;
+      }
 
       const response = parsed.response;
       if (response.id === null) {
@@ -317,6 +326,14 @@ export class BrokerClient {
     }
     if (batch.overflow) this.#fail("protocol violation", new Error("response frame too large"));
     this.#pump();
+  }
+
+  #answerPing(): void {
+    if (this.#pongPending) return;
+    this.#pongPending = true;
+    this.#socket.write(PONG_FRAME, () => {
+      this.#pongPending = false;
+    });
   }
 
   /** Idempotent. Settles every pending caller exactly once and releases all request state. */

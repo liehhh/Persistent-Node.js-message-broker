@@ -6,6 +6,11 @@
 //
 // Nothing in this protocol reports durability: this milestone's broker is in-memory only.
 
+// Heartbeats (Step 6) follow the same policy: connection-level "ping"/"pong" frames were added to
+// v1 without a version bump. They are sent automatically, with no negotiation, so a client that
+// neither answers nor sends other traffic is closed after the broker's idle interval plus grace.
+// See the README for what raw clients must do.
+//
 // Compatibility rule: PROTOCOL_VERSION is the only version. A request whose "v" differs is
 // refused with unsupported_version. Step 5 added response outcomes (claim: "at_limit";
 // publish: "rejected") and a delivery field ("redelivered") WITHOUT bumping the version,

@@ -5,16 +5,16 @@ import { after } from "node:test";
 import { FrameDecoder, MAX_FRAME_BYTES } from "@broker/protocol";
 import { BrokerClient } from "@broker/sdk";
 import { BrokerCore, type BrokerCoreOptions } from "../src/core.ts";
-import { BrokerServer } from "../src/server.ts";
+import { BrokerServer, type HeartbeatOptions } from "../src/server.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
 after(async () => {
   for (const cleanup of cleanups.reverse()) await cleanup();
 });
 
-export async function startBroker(limits: BrokerCoreOptions = {}) {
+export async function startBroker(limits: BrokerCoreOptions = {}, heartbeat?: HeartbeatOptions) {
   const core = new BrokerCore(limits);
-  const server = new BrokerServer({ port: 0, core });
+  const server = new BrokerServer({ port: 0, core, ...(heartbeat === undefined ? {} : { heartbeat }) });
   const address = await server.listen();
   cleanups.push(() => server.close());
   return { server, core, port: address.port };

@@ -2,12 +2,13 @@
 
 A single-node, RabbitMQ-inspired message broker in Node.js and TypeScript. Behavior is defined by [`docs/broker-contract.md`](docs/broker-contract.md); implementation and tests must follow it.
 
-**Current milestone: bounded consumption, overload handling, and requeue on disconnect, on top of the in-memory broker served over TCP.** A worker can hold one job while another keeps completing others. If the holder's connection closes, its job goes back to ready for another worker. If producers fill the broker, the next publish is explicitly rejected and enqueues nothing. There is no persistence or crash recovery yet. Everything the broker holds is volatile, so its `enqueued` and `accepted` responses are **not** the contract's durable confirmations.
+**Current milestone: bounded consumption, overload handling, requeue on disconnect, and heartbeat detection of silent peers, on top of the in-memory broker served over TCP.** A worker can hold one job while another keeps completing others. If the holder's connection closes, its job goes back to ready for another worker. If producers fill the broker, the next publish is explicitly rejected and enqueues nothing. There is no persistence or crash recovery yet. Everything the broker holds is volatile, so its `enqueued` and `accepted` responses are **not** the contract's durable confirmations.
 
 ### Current limitations
 
 - **Restarting the broker loses all state.** Queues, bindings, and every message are in memory only. There is no crash recovery.
-- **Requeue happens only when the broker observes the connection close.** A peer that stays connected but goes silent (a hung or partitioned worker, a half-open connection) is not detected: its deliveries stay outstanding, keep counting against the budgets, and are not redelivered. There are no heartbeats or ack timeouts yet.
+- **Silent peers are detected by heartbeats, approximately and only for connection liveness.** A peer that stays connected but stops answering is closed after roughly the idle interval plus the grace period (defaults 15 s + 10 s, plus up to one sweep tick). There is still no job deadline or acknowledgement timeout: a live worker may hold a delivery as long as it likes. A peer that is alive at the TCP level but never acknowledges is not touched.
+- **Existing clients must answer pings.** Heartbeats were added to protocol v1 without a version bump or negotiation, so a client that does not answer pings (and sends nothing else) is closed after the idle interval plus grace. See "Heartbeats".
 - **Delivery is still at-least-once.** A worker that finished its side effect and then disconnected before its acknowledgement was accepted will see the job again (`redelivered: true`). Handlers must be idempotent and deduplicate on `messageId`.
 - **Not bounded yet:** the number of declared queues, bindings, and open connections. The budgets below bound only queue copies and retained payload bytes.
 - No authentication and no push-based delivery. The broker binds to loopback by default; do not expose it to a network.
@@ -155,6 +156,32 @@ The byte budget must be at least 262,144 (the protocol's payload limit), or a ma
 When the server observes a connection close (including after an error), everything that connection held goes back to ready, exactly once. Each copy keeps its message ID and queue and gets a fresh delivery ID on its next claim; the old delivery ID is dead and its acknowledgement is `stale`. Copies already completed, in this or other queues, are untouched. This also covers a claim the broker granted just before the socket died, whose response the client never saw.
 
 **Ready order.** Returned copies are served before never-claimed ones. Copies returned by one disconnect keep their original enqueue order; copies from earlier disconnects go first. The contract promises no order after a redelivery (section 7), so consumers must not rely on this. First delivery of never-claimed copies is still in publish order.
+
+### Heartbeats
+
+The broker probes idle connections so a silent peer (hung process, partition, half-open socket) does not hold deliveries forever. When the broker declares a peer dead it destroys that socket; the normal close path then requeues what the connection held, exactly once, and `connection-closed` is emitted only after that cleanup finished.
+
+**Frames.** Heartbeats are not requests or responses. They have no `id`, `op` or `ok`, consume no credit, and cannot settle an SDK request:
+
+```
+broker -> client   {"v":1,"heartbeat":"ping"}
+client -> broker   {"v":1,"heartbeat":"pong"}
+```
+
+Exactly those two keys. A malformed heartbeat from a client gets `invalid_request`; from the broker it is a protocol violation and the SDK closes the connection.
+
+**Automatic, not negotiated.** There is no handshake. The broker always sends pings unless disabled, and the SDK answers every ping on its own, even while the application is waiting on a long job (it is answered from the socket's read path, not from application code). Heartbeats were added to v1 without a version bump, consistent with the v1 policy (additive frames, no released clients). **A raw TCP client must do one of these:** reply to each ping with the pong frame, send any other frame (any inbound bytes count as liveness) at least once per idle interval, or run against a broker started with the interval set to 0.
+
+**Timing (approximate).** A connection that has sent nothing for `interval` ms gets one ping. If it then sends nothing for `grace` ms it is closed. Any inbound data resets both. One shared timer sweeps all connections every `max(5 ms, min(interval, grace) / 4)`, so detection takes about `interval + grace` plus up to one tick, never a guaranteed bound. Time is measured with a monotonic clock. At most one ping is outstanding per connection.
+
+**Backpressure.** No ping is written while the socket is backed up, so pings never pile up behind a blocked write. A connection whose writes stay blocked for `interval + grace` is treated as dead.
+
+| Setting | Flag | Environment | Default |
+| --- | --- | --- | --- |
+| Idle time before a probe (0 disables heartbeats) | `--heartbeat-interval-ms` | `BROKER_HEARTBEAT_INTERVAL_MS` | 15000 |
+| Silence allowed after a probe | `--heartbeat-grace-ms` | `BROKER_HEARTBEAT_GRACE_MS` | 10000 |
+
+Keep the grace longer than the worst pause a healthy peer can have in its event loop. A worker that blocks its event loop (a tight synchronous loop) cannot answer pings and will be closed; that is intended.
 
 ### Error codes
 

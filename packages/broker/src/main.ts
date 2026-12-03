@@ -1,8 +1,8 @@
 // Broker process entry point: serves one in-memory BrokerCore over TCP.
 //
 // LIMITATIONS (see README): all state is in memory and is lost when this process exits.
-// A disconnected client's deliveries are returned to ready, but a connected-yet-silent
-// peer is not detected, and there is no persistence or crash recovery.
+// A closed connection's deliveries are returned to ready, and heartbeats close connections
+// whose peer has gone silent. There is no persistence or crash recovery.
 // Behavior is governed by docs/broker-contract.md.
 
 import { parseArgs } from "node:util";
@@ -11,7 +11,7 @@ import {
   DEFAULT_MAX_RETAINED_PAYLOAD_BYTES,
   DEFAULT_PREFETCH,
 } from "./core.ts";
-import { BrokerServer } from "./server.ts";
+import { BrokerServer, DEFAULT_HEARTBEAT_GRACE_MS, DEFAULT_HEARTBEAT_INTERVAL_MS } from "./server.ts";
 
 const DEFAULT_PORT = 7070;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -23,6 +23,8 @@ const { values } = parseArgs({
     prefetch: { type: "string" },
     "max-payload-bytes": { type: "string" },
     "max-copies": { type: "string" },
+    "heartbeat-interval-ms": { type: "string" },
+    "heartbeat-grace-ms": { type: "string" },
   },
 });
 
@@ -60,9 +62,31 @@ const maxOutstandingCopies = integerSetting(
   "max-copies",
 );
 
+const heartbeatIntervalMs = integerSetting(
+  values["heartbeat-interval-ms"],
+  "BROKER_HEARTBEAT_INTERVAL_MS",
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+  0,
+  3_600_000,
+  "heartbeat-interval-ms",
+);
+const heartbeatGraceMs = integerSetting(
+  values["heartbeat-grace-ms"],
+  "BROKER_HEARTBEAT_GRACE_MS",
+  DEFAULT_HEARTBEAT_GRACE_MS,
+  1,
+  3_600_000,
+  "heartbeat-grace-ms",
+);
+
 let server: BrokerServer;
 try {
-  server = new BrokerServer({ host, port, limits: { prefetch, maxRetainedPayloadBytes, maxOutstandingCopies } });
+  server = new BrokerServer({
+    host,
+    port,
+    limits: { prefetch, maxRetainedPayloadBytes, maxOutstandingCopies },
+    heartbeat: { intervalMs: heartbeatIntervalMs, graceMs: heartbeatGraceMs },
+  });
 } catch (err) {
   fail(err instanceof Error ? err.message : String(err));
 }
@@ -72,6 +96,11 @@ try {
   console.log("broker: in-memory only. Queues and messages are lost when this process exits.");
   console.log(
     `broker: limits prefetch=${prefetch} max-copies=${maxOutstandingCopies} max-payload-bytes=${maxRetainedPayloadBytes}`,
+  );
+  console.log(
+    heartbeatIntervalMs === 0
+      ? "broker: heartbeats disabled; silent peers are never detected"
+      : `broker: heartbeat probe after ${heartbeatIntervalMs} ms idle, close after ${heartbeatGraceMs} ms more of silence (approximate)`,
   );
   if (!LOOPBACK_HOSTS.has(host)) console.warn(`broker: WARNING listening on non-loopback host ${host}; the protocol has no authentication.`);
   // Readiness signal, parsed by the TCP demo. Keep this format stable.

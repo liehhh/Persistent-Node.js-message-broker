@@ -52,12 +52,21 @@ function isBase64(value: string): boolean {
  * request ID, version, operation, exact field set, field types and limits, and payload.
  */
 export function parseRequestFrame(frame: Uint8Array): ParsedRequest {
-  let value: unknown;
+  const value = decodeJson(frame);
+  if (value === undefined) return fail(null, "malformed_frame", "frame is not valid UTF-8 JSON");
+  return parseRequestValue(value);
+}
+
+/** UTF-8 + JSON decode. Returns undefined when the bytes are not valid. */
+function decodeJson(frame: Uint8Array): unknown {
   try {
-    value = JSON.parse(utf8.decode(frame));
+    return JSON.parse(utf8.decode(frame));
   } catch {
-    return fail(null, "malformed_frame", "frame is not valid UTF-8 JSON");
+    return undefined;
   }
+}
+
+function parseRequestValue(value: unknown): ParsedRequest {
   if (!isPlainObject(value)) return fail(null, "malformed_frame", "frame must be a JSON object");
 
   const rawId = value["id"];
@@ -155,12 +164,11 @@ const isString = (v: unknown): v is string => typeof v === "string";
 
 /** Validates a response frame's structure. Returns ok:false for anything unexpected. */
 export function parseResponseFrame(frame: Uint8Array): ParsedResponse {
-  let value: unknown;
-  try {
-    value = JSON.parse(utf8.decode(frame));
-  } catch {
-    return { ok: false };
-  }
+  const value = decodeJson(frame);
+  return value === undefined ? { ok: false } : parseResponseValue(value);
+}
+
+function parseResponseValue(value: unknown): ParsedResponse {
   if (!isPlainObject(value) || value["v"] !== PROTOCOL_VERSION) return { ok: false };
 
   const id = value["id"];
@@ -208,4 +216,48 @@ export function parseResponseFrame(frame: Uint8Array): ParsedResponse {
     default:
       return { ok: false };
   }
+}
+
+// ---------------------------------------------------------------------------------------
+// Heartbeats: connection-level frames, separate from requests and responses.
+//
+//   broker -> client   {"v":1,"heartbeat":"ping"}
+//   client -> broker   {"v":1,"heartbeat":"pong"}
+//
+// They carry no id, op or ok, never reach the core, consume no credit, and can never settle
+// a request. Any inbound bytes also count as evidence of liveness; pong is simply the
+// cheapest frame a client can send when it has nothing else to say.
+// ---------------------------------------------------------------------------------------
+
+export const PING_FRAME: Buffer = encodeFrame({ v: PROTOCOL_VERSION, heartbeat: "ping" });
+export const PONG_FRAME: Buffer = encodeFrame({ v: PROTOCOL_VERSION, heartbeat: "pong" });
+
+/** What the broker can receive: a heartbeat reply, or an ordinary request (valid or not). */
+export type ClientFrame = { readonly kind: "pong" } | ({ readonly kind: "request" } & ParsedRequest);
+
+export function parseClientFrame(frame: Uint8Array): ClientFrame {
+  const value = decodeJson(frame);
+  if (value === undefined) return { kind: "request", ...fail(null, "malformed_frame", "frame is not valid UTF-8 JSON") };
+  if (isPlainObject(value) && "heartbeat" in value) {
+    const exact = Object.keys(value).length === 2 && value["v"] === PROTOCOL_VERSION && value["heartbeat"] === "pong";
+    return exact ? { kind: "pong" } : { kind: "request", ...fail(null, "invalid_request", 'heartbeat frames from clients must be exactly {"v":1,"heartbeat":"pong"}') };
+  }
+  return { kind: "request", ...parseRequestValue(value) };
+}
+
+/** What a client can receive: a heartbeat probe, a response, or something unintelligible. */
+export type ServerFrame =
+  | { readonly kind: "ping" }
+  | { readonly kind: "response"; readonly response: Response }
+  | { readonly kind: "invalid" };
+
+export function parseServerFrame(frame: Uint8Array): ServerFrame {
+  const value = decodeJson(frame);
+  if (value === undefined) return { kind: "invalid" };
+  if (isPlainObject(value) && "heartbeat" in value) {
+    const exact = Object.keys(value).length === 2 && value["v"] === PROTOCOL_VERSION && value["heartbeat"] === "ping";
+    return exact ? { kind: "ping" } : { kind: "invalid" };
+  }
+  const parsed = parseResponseValue(value);
+  return parsed.ok ? { kind: "response", response: parsed.response } : { kind: "invalid" };
 }

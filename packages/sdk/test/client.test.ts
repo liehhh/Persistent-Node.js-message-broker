@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import net from "node:net";
 import { after, test } from "node:test";
-import { encodeOk, FrameDecoder, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, type WireResult } from "@broker/protocol";
+import { encodeOk, FrameDecoder, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, PING_FRAME, type WireResult } from "@broker/protocol";
 import { BrokerClient, BrokerError, ClientOverloadedError, ConnectionClosedError } from "../src/index.ts";
 
 /** One accepted connection of a scripted fake broker. */
@@ -304,6 +304,39 @@ test("a definite rejection is distinct from an unknown outcome", async () => {
   const settled = assert.rejects(unknown, (e: unknown) => e instanceof ConnectionClosedError && e.outcome === "unknown");
   await conn.requests(2);
   conn.socket.destroy();
+  await settled;
+  await client.closed;
+});
+
+test("a heartbeat ping is answered automatically and cannot settle or disturb a pending request", async () => {
+  const broker = await fakeBroker();
+  const { client, conn } = await connect(broker);
+
+  const pending = client.claim({ queue: "q" });
+  const [request] = await conn.requests(1);
+
+  // The caller is "busy": the claim is unanswered, yet each ping gets its own pong.
+  const pongs = () => conn.received.filter((f) => f["heartbeat"] !== undefined);
+  for (let n = 1; n <= 3; n++) {
+    conn.socket.write(PING_FRAME);
+    while (pongs().length < n) await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  assert.ok(pongs().every((f) => f["v"] === 1 && f["heartbeat"] === "pong" && Object.keys(f).length === 2));
+
+  // The request is still pending and resolves from its own response, not from a ping.
+  conn.reply(request!["id"], { kind: "empty" });
+  assert.deepEqual(await pending, { kind: "empty" });
+  await client.close();
+});
+
+test("a malformed heartbeat frame from the broker is a protocol violation", async () => {
+  const broker = await fakeBroker();
+  const { client, conn } = await connect(broker);
+
+  const pending = client.claim({ queue: "q" });
+  const settled = assert.rejects(pending, ConnectionClosedError);
+  await conn.requests(1);
+  conn.socket.write(Buffer.from('{"v":1,"heartbeat":"pang"}\n'));
   await settled;
   await client.closed;
 });
