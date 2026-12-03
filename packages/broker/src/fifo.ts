@@ -15,6 +15,11 @@ export class Fifo<T extends object> {
     return this.#items.length - this.#head;
   }
 
+  /** The next item without removing it. */
+  peek(): T | undefined {
+    return this.#items[this.#head];
+  }
+
   push(item: T): void {
     this.#items.push(item);
   }

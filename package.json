@@ -12,7 +12,12 @@
     "demo": "pnpm --filter @broker/demo demo",
     "broker": "pnpm --filter @broker/broker start",
     "console": "pnpm --filter @broker/console dev",
-    "demo:tcp": "pnpm --filter @broker/demo demo:tcp"
+    "demo:tcp": "pnpm --filter @broker/demo demo:tcp",
+    "verify:recovery": "pnpm --filter @broker/demo verify:recovery",
+    "bench:broker": "pnpm --filter @broker/demo bench:broker",
+    "demo:console": "pnpm --filter @broker/console build && pnpm --filter @broker/demo demo:console",
+    "build:production": "pnpm --filter @broker/console build",
+    "start:production": "node packages/demo/src/start-production.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

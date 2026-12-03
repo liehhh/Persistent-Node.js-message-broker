@@ -4,7 +4,14 @@
 // byte 0x0A. Requests carry a client-chosen string `id`; each response echoes it.
 // Payload bytes travel as standard base64 strings.
 //
-// Nothing in this protocol reports durability: this milestone's broker is in-memory only.
+// Durability (Step 7): a broker started with a data directory answers with DISTINCT durable
+// outcomes, sent only after the journal write and sync succeeded: "declare_confirmed",
+// "bind_confirmed", "confirmed" (publish) and "ack_confirmed" (acknowledge). A broker without a
+// data directory keeps answering "declared", "bound", "enqueued" and "accepted", which mean only
+// that volatile state changed. The two sets never mix, so a response's kind says which guarantee
+// it carries. Like the other additions to v1 this adds outcomes without a version bump (no
+// released client exists); a client built before it treats a durable broker's answers as a
+// protocol violation, so run the matching SDK.
 
 // Heartbeats (Step 6) follow the same policy: connection-level "ping"/"pong" frames were added to
 // v1 without a version bump. They are sent automatically, with no negotiation, so a client that
@@ -72,8 +79,15 @@ export const ERROR_CODES = [
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
-/** Why a publish was refused. Both mean nothing was enqueued and no capacity was used. */
-export const REJECT_REASONS = ["copy_budget", "byte_budget"] as const;
+/**
+ * Why a publish was refused. All mean nothing was recorded and no capacity was used.
+ * "record_size": durable mode only; the message and its destination names would not fit in one
+ * journal record (more destinations than the record limit allows).
+ * "disk_space": durable mode only; free disk space is below the broker's reserve. Acknowledgements
+ * are still accepted, and publishing works again once space is freed (workers acknowledging and
+ * the journal compacting).
+ */
+export const REJECT_REASONS = ["copy_budget", "byte_budget", "record_size", "disk_space"] as const;
 export type RejectReason = (typeof REJECT_REASONS)[number];
 
 /** Result bodies as they appear on the wire (payload is base64). */
@@ -81,6 +95,11 @@ export type WireResult =
   | { readonly kind: "declared" }
   | { readonly kind: "bound" }
   | { readonly kind: "enqueued"; readonly messageId: string; readonly queues: readonly string[] }
+  // Durable mode only. Each is sent after the record is on disk and synced.
+  | { readonly kind: "declare_confirmed" }
+  | { readonly kind: "bind_confirmed" }
+  | { readonly kind: "confirmed"; readonly messageId: string; readonly queues: readonly string[] }
+  | { readonly kind: "ack_confirmed" }
   | { readonly kind: "unroutable" }
   | { readonly kind: "rejected"; readonly reason: RejectReason }
   | {

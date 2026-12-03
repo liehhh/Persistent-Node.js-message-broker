@@ -10,7 +10,11 @@
     "test": "node --test \"test/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json",
     "build": "tsc -p tsconfig.build.json",
-    "demo:tcp": "node src/run-tcp-demo.ts"
+    "demo:tcp": "node src/run-tcp-demo.ts",
+    "verify:recovery": "node src/verify-recovery.ts",
+    "bench:broker": "node src/bench-broker.ts",
+    "demo:console": "node src/run-console-demo.ts",
+    "start:production": "node src/start-production.ts"
   },
   "devDependencies": {
     "@broker/broker": "workspace:*"

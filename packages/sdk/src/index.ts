@@ -7,5 +7,6 @@ export {
   type AcknowledgeResult,
   type ClaimResult,
   type ConnectOptions,
+  type DeclarationResult,
   type PublishResult,
 } from "./client.ts";

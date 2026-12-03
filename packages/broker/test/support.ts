@@ -1,10 +1,14 @@
 // Shared helpers for loopback integration tests. Registers its own cleanup with node:test.
 import { once } from "node:events";
+import fs from "node:fs/promises";
 import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 import { after } from "node:test";
 import { FrameDecoder, MAX_FRAME_BYTES } from "@broker/protocol";
 import { BrokerClient } from "@broker/sdk";
 import { BrokerCore, type BrokerCoreOptions } from "../src/core.ts";
+import { Journal, type JournalFile, type JournalOptions } from "../src/journal.ts";
 import { BrokerServer, type HeartbeatOptions } from "../src/server.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -12,9 +16,80 @@ after(async () => {
   for (const cleanup of cleanups.reverse()) await cleanup();
 });
 
-export async function startBroker(limits: BrokerCoreOptions = {}, heartbeat?: HeartbeatOptions) {
+/** A fresh temporary data directory, removed after the tests (after servers started later have closed). */
+export async function tempDir(): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "broker-test-"));
+  cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+/**
+ * Wraps the journal's file so a test can hold the next sync open, make it fail, fail the next
+ * write, or cap how many bytes a write accepts. Nothing here sleeps: a held sync resolves when released.
+ */
+export function controllableFile() {
+  let armedSync: { reached: () => void; gate: Promise<void> } | undefined;
+  let failWrite: Error | undefined;
+  const control = {
+    /** Chunk size cap for every write, to exercise short writes. */
+    maxWriteBytes: Infinity,
+    /** The next sync blocks after the bytes were written. `reached` resolves when it is blocked. */
+    holdNextSync() {
+      let reached!: () => void;
+      let release!: () => void;
+      let fail!: (error: Error) => void;
+      const reachedPromise = new Promise<void>((resolve) => (reached = resolve));
+      const gate = new Promise<void>((resolve, reject) => {
+        release = resolve;
+        fail = reject;
+      });
+      gate.catch(() => {}); // handled where it is awaited; avoids a spurious unhandled rejection if never reached
+      armedSync = { reached, gate };
+      return { reached: reachedPromise, release, fail };
+    },
+    failNextWrite(error: Error) {
+      failWrite = error;
+    },
+    wrapFile(file: JournalFile): JournalFile {
+      return {
+        async write(data, offset) {
+          if (failWrite !== undefined) {
+            const error = failWrite;
+            failWrite = undefined;
+            throw error;
+          }
+          return file.write(data.subarray(0, Math.min(data.byteLength, offset + control.maxWriteBytes)), offset);
+        },
+        async sync() {
+          const armed = armedSync;
+          armedSync = undefined;
+          if (armed !== undefined) {
+            armed.reached();
+            await armed.gate; // rejects when the test calls fail()
+          }
+          await file.sync();
+        },
+        close: () => file.close(),
+      };
+    },
+  };
+  return control;
+}
+
+/** Opens a journal in a fresh temporary directory. Pass it to startBroker, which then owns closing it. */
+export async function openJournal(options: JournalOptions = {}): Promise<{ journal: Journal; dir: string }> {
+  const dir = await tempDir();
+  return { journal: await Journal.open(dir, options), dir };
+}
+
+export async function startBroker(limits: BrokerCoreOptions = {}, heartbeat?: HeartbeatOptions, journal?: Journal) {
   const core = new BrokerCore(limits);
-  const server = new BrokerServer({ port: 0, core, ...(heartbeat === undefined ? {} : { heartbeat }) });
+  const server = new BrokerServer({
+    port: 0,
+    core,
+    ...(heartbeat === undefined ? {} : { heartbeat }),
+    ...(journal === undefined ? {} : { journal }),
+  });
   const address = await server.listen();
   cleanups.push(() => server.close());
   return { server, core, port: address.port };

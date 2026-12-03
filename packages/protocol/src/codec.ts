@@ -187,16 +187,20 @@ function parseResponseValue(value: unknown): ParsedResponse {
   switch (result["kind"]) {
     case "declared":
     case "bound":
+    case "declare_confirmed":
+    case "bind_confirmed":
+    case "ack_confirmed":
     case "unroutable":
     case "empty":
     case "at_limit":
     case "accepted":
     case "stale":
       return { ok: true, response: { v: PROTOCOL_VERSION, id, ok: true, result: { kind: result["kind"] } } };
-    case "enqueued": {
+    case "enqueued":
+    case "confirmed": {
       const queues = result["queues"];
       if (!isString(result["messageId"]) || !Array.isArray(queues) || !queues.every(isString)) return { ok: false };
-      return { ok: true, response: { v: PROTOCOL_VERSION, id, ok: true, result: { kind: "enqueued", messageId: result["messageId"], queues } } };
+      return { ok: true, response: { v: PROTOCOL_VERSION, id, ok: true, result: { kind: result["kind"], messageId: result["messageId"], queues } } };
     }
     case "rejected": {
       const reason = result["reason"];

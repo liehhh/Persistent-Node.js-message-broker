@@ -14,8 +14,17 @@ import {
 } from "@broker/protocol";
 
 export type PublishResult =
-  /** Recorded in the broker's memory for each listed queue. Not durable in this milestone. */
+  /**
+   * Memory-mode broker: recorded in the broker's memory for each listed queue. NOT durable; a
+   * broker restart loses it.
+   */
   | { readonly kind: "enqueued"; readonly messageId: string; readonly queues: readonly string[] }
+  /**
+   * Durable-mode broker: the message and its full set of destination queues are on disk (written
+   * and synced) before this was sent. It says nothing about delivery. This is the only publish
+   * outcome that promises durability.
+   */
+  | { readonly kind: "confirmed"; readonly messageId: string; readonly queues: readonly string[] }
   /** No queue is bound to the routing key. Nothing was enqueued. */
   | { readonly kind: "unroutable" }
   /**
@@ -23,7 +32,10 @@ export type PublishResult =
    * capacity was used, so publishing it again later cannot create a duplicate. Back off
    * before retrying (the SDK never retries for you). "copy_budget" means too many unfinished
    * queue copies; "byte_budget" means too many retained payload bytes. Both clear as workers
-   * acknowledge work. This differs from a ConnectionClosedError, where the outcome may be unknown.
+   * acknowledge work. "record_size" (durable mode) means the message plus its destination names
+   * cannot fit in one journal record, and will not fit until fewer queues are bound to the key.
+   * "disk_space" (durable mode) means the broker's disk is below its reserve: back off and retry later.
+   * This differs from a ConnectionClosedError, where the outcome may be unknown.
    */
   | { readonly kind: "rejected"; readonly reason: RejectReason };
 
@@ -57,8 +69,13 @@ export type ClaimResult =
   | { readonly kind: "at_limit" };
 
 export type AcknowledgeResult =
-  /** Valid; recorded in the broker's memory only. Not durable in this milestone. */
+  /** Memory-mode broker: valid, recorded in the broker's memory only. NOT durable; the copy is redelivered after a restart. */
   | { readonly kind: "accepted" }
+  /**
+   * Durable-mode broker: valid, and this queue copy's completion is on disk. It will never be
+   * redelivered. It says nothing about the message's copies in other queues.
+   */
+  | { readonly kind: "ack_confirmed" }
   /** Not the current attempt, or not owned by this connection. Nothing changed. */
   | { readonly kind: "stale" };
 
@@ -102,6 +119,11 @@ export class ClientOverloadedError extends Error {
     super(`too many requests waiting on this connection (limit ${maxQueued}); the request was not sent`);
     this.name = "ClientOverloadedError";
   }
+}
+
+/** Result of declareQueue and bind. `durable` is true when the broker confirmed the change is on disk (durable mode). */
+export interface DeclarationResult {
+  readonly durable: boolean;
 }
 
 export interface ConnectOptions {
@@ -186,29 +208,36 @@ export class BrokerClient {
     });
   }
 
-  async declareQueue(queue: string): Promise<void> {
+  async declareQueue(queue: string): Promise<DeclarationResult> {
     assertName(queue, "queue", false);
-    await this.#call({ op: "declareQueue", queue }, ["declared"]);
+    const result = await this.#call({ op: "declareQueue", queue }, ["declared", "declare_confirmed"]);
+    return { durable: result.kind === "declare_confirmed" };
   }
 
-  async bind(options: { readonly queue: string; readonly routingKey: string }): Promise<void> {
+  async bind(options: { readonly queue: string; readonly routingKey: string }): Promise<DeclarationResult> {
     assertName(options.queue, "queue", false);
     assertName(options.routingKey, "routingKey", true);
-    await this.#call({ op: "bind", queue: options.queue, routingKey: options.routingKey }, ["bound"]);
+    const result = await this.#call({ op: "bind", queue: options.queue, routingKey: options.routingKey }, ["bound", "bind_confirmed"]);
+    return { durable: result.kind === "bind_confirmed" };
   }
 
-  /** Never retried automatically: after a ConnectionClosedError with outcome "unknown", retrying may duplicate. */
+  /**
+   * Never retried automatically: after a ConnectionClosedError with outcome "unknown", retrying may duplicate.
+   * That includes a durable broker's storage failure: the message may be on disk even though it was never confirmed.
+   */
   async publish(options: { readonly routingKey: string; readonly payload: Uint8Array }): Promise<PublishResult> {
     assertName(options.routingKey, "routingKey", true);
     if (!(options.payload instanceof Uint8Array)) throw new TypeError("payload must be a Uint8Array");
     const result = await this.#call({ op: "publish", routingKey: options.routingKey, payload: options.payload }, [
       "enqueued",
+      "confirmed",
       "unroutable",
       "rejected",
     ]);
     switch (result.kind) {
       case "enqueued":
-        return { kind: "enqueued", messageId: result.messageId, queues: result.queues };
+      case "confirmed":
+        return { kind: result.kind, messageId: result.messageId, queues: result.queues };
       case "rejected":
         return { kind: "rejected", reason: result.reason };
       default:
@@ -236,15 +265,19 @@ export class BrokerClient {
     }
   }
 
-  /** Never retried automatically: after a ConnectionClosedError with outcome "unknown", the delivery may or may not be completed. */
+  /**
+   * Never retried automatically: after a ConnectionClosedError with outcome "unknown", the delivery may or may not be completed
+   * (the broker may have made the completion durable even though the confirmation never arrived).
+   */
   async acknowledge(options: { readonly queue: string; readonly deliveryId: string }): Promise<AcknowledgeResult> {
     assertName(options.queue, "queue", false);
     assertName(options.deliveryId, "deliveryId", false);
     const result = await this.#call({ op: "acknowledge", queue: options.queue, deliveryId: options.deliveryId }, [
       "accepted",
+      "ack_confirmed",
       "stale",
     ]);
-    return { kind: result.kind === "accepted" ? "accepted" : "stale" };
+    return { kind: result.kind };
   }
 
   /** Closes the connection. Requests still waiting settle with ConnectionClosedError. */

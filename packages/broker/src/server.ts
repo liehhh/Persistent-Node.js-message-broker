@@ -1,8 +1,10 @@
 // TCP front end for BrokerCore. Speaks the newline-delimited JSON protocol defined in
 // @broker/protocol. All routing, credit, admission and acknowledgement rules stay in the core.
 //
-// Everything served here is in memory. A response of `enqueued` or `accepted` means the
-// core changed its volatile state; it does not mean anything is durable.
+// Two modes. Without a journal everything is in memory: `declared`, `bound`, `enqueued` and
+// `accepted` mean only that the core changed its volatile state. With a journal, state-changing
+// requests are answered only after their record was written and synced, with the distinct
+// outcomes `declare_confirmed`, `bind_confirmed`, `confirmed` and `ack_confirmed`.
 
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
@@ -17,13 +19,26 @@ import {
   parseClientFrame,
   payloadToBase64,
   PING_FRAME,
+  type ClientFrame,
   type Request,
   type WireResult,
 } from "@broker/protocol";
-import { BrokerCore, UnknownQueueError, type BrokerCoreOptions } from "./core.ts";
+import { BrokerCore, UnknownQueueError, type BrokerCoreOptions, type BrokerEvents, type CoreInspection } from "./core.ts";
+import { DurableBroker, type DurableObserver } from "./durable.ts";
+import { JournalError, type Journal } from "./journal.ts";
 
 /** How long a connection that sent an oversized frame may keep sending before it is cut off. */
 const FAILED_CONNECTION_GRACE_MS = 2000;
+
+/** On an orderly durable shutdown, how long clients get to receive their last responses and hang up. */
+const SHUTDOWN_GRACE_MS = 1000;
+
+/**
+ * Durable mode: requests of one connection that may be waiting for the disk at once. Declarations
+ * and bindings wait for everything before them, and everything after waits for them, so a
+ * pipelined declare-then-bind behaves as it does in memory mode.
+ */
+const MAX_PIPELINED_DURABLE_OPS = 32;
 
 /** How long a connection may be idle (no bytes received) before the broker probes it. 0 disables heartbeats. */
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
@@ -48,6 +63,19 @@ interface Connection {
   closing: boolean;
 }
 
+/**
+ * Everything the management layer can observe. All hooks are optional, synchronous, constant-cost and
+ * must not throw; none receives a payload.
+ */
+export interface ServerObserver extends BrokerEvents, DurableObserver {
+  /** A TCP connection was accepted. `consumer` is the broker-generated identity the core uses; `peer` is host:port. */
+  connectionOpened?(consumer: string, peer: string): void;
+  /** A connection closed (called before its deliveries are returned to ready). */
+  connectionClosed?(consumer: string): void;
+  /** A publish got a definite `rejected` answer. */
+  publishRejected?(reason: string): void;
+}
+
 export interface BrokerServerOptions {
   /** Interface to bind. Defaults to loopback; the protocol has no authentication. */
   readonly host?: string;
@@ -59,6 +87,13 @@ export interface BrokerServerOptions {
   readonly limits?: BrokerCoreOptions;
   /** Liveness probing of idle connections. Defaults: probe after 15 s idle, close after 10 s more of silence. */
   readonly heartbeat?: HeartbeatOptions;
+  /**
+   * Durable mode: an open journal this server takes ownership of (close() closes it). Omit for
+   * memory mode. Replay is not implemented, so the journal must have been opened empty.
+   */
+  readonly journal?: Journal;
+  /** Observation hooks for the management layer. Ignored for a `core` supplied by the caller. */
+  readonly observer?: ServerObserver;
 }
 
 export interface ListenAddress {
@@ -75,6 +110,9 @@ export interface ListenAddress {
  * - "heartbeat-ping": an idle connection was probed.
  * - "heartbeat-timeout": a peer was declared dead and its socket is being closed. The usual
  *   close path follows: deliveries are requeued, then "connection-closed" is emitted.
+ * - "storage-failure" (error): a journal write or sync failed. The server stops listening and
+ *   drops every connection without answering the requests that were waiting on the disk, so
+ *   those clients see an unknown outcome and nobody is told that a retry is safe.
  */
 export class BrokerServer extends EventEmitter {
   readonly #core: BrokerCore;
@@ -84,8 +122,14 @@ export class BrokerServer extends EventEmitter {
   readonly #connections = new Set<Connection>();
   readonly #heartbeatIntervalMs: number;
   readonly #heartbeatGraceMs: number;
+  readonly #journal: Journal | undefined;
+  readonly #durable: DurableBroker | undefined;
+  readonly #observer: ServerObserver | undefined;
   #sweeper: NodeJS.Timeout | undefined;
   #listening = false;
+  #draining = false;
+  #storageFailure: JournalError | undefined;
+  #closing: Promise<void> | undefined;
 
   constructor(options: BrokerServerOptions = {}) {
     super();
@@ -104,7 +148,13 @@ export class BrokerServer extends EventEmitter {
     if (!Number.isSafeInteger(this.#heartbeatGraceMs) || this.#heartbeatGraceMs < 1) {
       throw new RangeError("heartbeat graceMs must be a positive integer");
     }
-    this.#core = options.core ?? new BrokerCore(options.limits);
+    this.#observer = options.observer;
+    this.#core = options.core ?? new BrokerCore({ ...options.limits, ...(options.observer === undefined ? {} : { events: options.observer }) });
+    this.#journal = options.journal;
+    if (options.journal !== undefined) {
+      this.#durable = new DurableBroker(this.#core, options.journal, options.observer);
+      options.journal.on("failure", (err: JournalError) => this.#storageFailed(err));
+    }
     this.#host = options.host ?? "127.0.0.1";
     this.#port = options.port ?? 0;
     this.#server = net.createServer((socket) => this.#accept(socket));
@@ -113,6 +163,16 @@ export class BrokerServer extends EventEmitter {
   /** Number of currently open client connections. */
   get connectionCount(): number {
     return this.#connections.size;
+  }
+
+  /** True in durable mode. */
+  get durable(): boolean {
+    return this.#durable !== undefined;
+  }
+
+  /** Management view derived from the core's authoritative state. */
+  inspect(): CoreInspection {
+    return this.#core.inspect();
   }
 
   /** Response bytes written but not yet accepted by clients' sockets, summed over connections. */
@@ -141,18 +201,63 @@ export class BrokerServer extends EventEmitter {
     });
   }
 
-  /** Stops accepting, drops every connection, and resolves once all of them are closed and released. */
-  async close(): Promise<void> {
-    if (!this.#server.listening) return;
+  /**
+   * Stops accepting and resolves once every connection is closed and released. Memory mode drops
+   * connections at once. Durable mode first lets every operation already admitted finish its
+   * flush and answer, then hangs up, then closes the journal.
+   */
+  close(): Promise<void> {
+    this.#closing ??= this.#close();
+    return this.#closing;
+  }
+
+  async #close(): Promise<void> {
     this.#stopSweeper();
-    const stopped = new Promise<void>((resolve, reject) => this.#server.close((err) => (err ? reject(err) : resolve())));
-    for (const { socket } of this.#connections) socket.destroy();
+    const stopped = this.#server.listening
+      ? new Promise<void>((resolve, reject) => this.#server.close((err) => (err ? reject(err) : resolve())))
+      : Promise.resolve();
+
+    let cutoff: NodeJS.Timeout | undefined;
+    if (this.#journal !== undefined && this.#storageFailure === undefined) {
+      this.#draining = true; // no new request is started from here on
+      await this.#journal.drain();
+      await new Promise<void>((resolve) => setImmediate(resolve)); // let the finished operations write their responses
+      for (const { socket } of this.#connections) socket.end();
+      cutoff = setTimeout(() => {
+        for (const { socket } of this.#connections) socket.destroy();
+      }, SHUTDOWN_GRACE_MS);
+    } else {
+      for (const { socket } of this.#connections) socket.destroy();
+    }
     await stopped;
     // net.Server may report closed before each socket's own 'close' handler has run.
     while (this.#connections.size > 0) await once(this, "connection-closed");
+    clearTimeout(cutoff);
+    await this.#journal?.close();
+  }
+
+  /**
+   * The journal failed: records may or may not be on disk, so nothing here can be trusted to
+   * match it. Stop serving. Waiting requests get no answer; their connections just close.
+   */
+  #storageFailed(err: JournalError): void {
+    if (this.#storageFailure !== undefined) return;
+    this.#storageFailure = err;
+    console.error(`broker: STORAGE FAILURE, no longer serving: ${err.message}`);
+    this.#stopSweeper();
+    if (this.#server.listening) this.#server.close();
+    for (const conn of this.#connections) {
+      conn.closing = true;
+      conn.socket.destroy();
+    }
+    this.emit("storage-failure", err);
   }
 
   #accept(socket: net.Socket): void {
+    if (this.#storageFailure !== undefined) {
+      socket.destroy();
+      return;
+    }
     // Server-generated and opaque. Clients cannot choose or see it, so they cannot
     // claim ownership of another connection's deliveries.
     const consumer = `conn-${randomUUID()}`;
@@ -170,6 +275,11 @@ export class BrokerServer extends EventEmitter {
     let overflowed = false;
     let failed = false;
     let released = false;
+    /** Durable mode: requests of this connection waiting for the journal, and whether one of them is a declare/bind. */
+    let pendingOps = 0;
+    let serialPending = false;
+    /** The pump stopped because of pendingOps; the socket is paused until one settles. */
+    let waiting = false;
 
     const conn: Connection = {
       socket,
@@ -179,6 +289,7 @@ export class BrokerServer extends EventEmitter {
       closing: false,
     };
     this.#connections.add(conn);
+    this.#observer?.connectionOpened?.(consumer, `${socket.remoteAddress ?? "?"}:${socket.remotePort ?? "?"}`);
     socket.setNoDelay(true);
     // A socket error is always followed by 'close', which is where this connection's state is
     // released. Errors alone must neither crash the process nor release anything twice.
@@ -187,6 +298,7 @@ export class BrokerServer extends EventEmitter {
       this.#connections.delete(conn);
       if (!released) {
         released = true;
+        this.#observer?.connectionClosed?.(consumer);
         // Observed disconnect: everything this connection held goes back to ready. Includes a
         // claim granted just before the socket died, whose response the client never saw.
         this.#core.releaseConsumer(consumer);
@@ -194,30 +306,60 @@ export class BrokerServer extends EventEmitter {
       this.emit("connection-closed");
     });
 
+    const send = (response: Buffer): void => {
+      if (socket.destroyed || !socket.writable) return;
+      if (!socket.write(response) && !blocked) {
+        blocked = true;
+        conn.blockedSince = performance.now();
+        socket.pause();
+        this.emit("backpressure");
+        socket.once("drain", () => {
+          blocked = false;
+          conn.blockedSince = undefined;
+          pump();
+          if (!blocked && !failed && !waiting) socket.resume();
+        });
+      }
+    };
+
+    const settle = (serialOp: boolean): void => {
+      pendingOps--;
+      if (serialOp) serialPending = false;
+      waiting = false;
+      pump();
+      if (!blocked && !failed && !waiting) socket.resume();
+    };
+
     const pump = (): void => {
       while (!blocked && !failed && backlogHead < backlog.length) {
-        const frame = backlog[backlogHead++]!;
+        if (this.#draining) break;
+        const parsed = parseClientFrame(backlog[backlogHead]!);
+        const serialOp = parsed.kind === "request" && parsed.ok && (parsed.request.op === "declareQueue" || parsed.request.op === "bind");
+        if (this.#durable !== undefined && (serialPending || pendingOps >= MAX_PIPELINED_DURABLE_OPS || (serialOp && pendingOps > 0))) {
+          waiting = true;
+          socket.pause();
+          break;
+        }
+        backlogHead++;
         if (backlogHead === backlog.length) {
           backlog.length = 0;
           backlogHead = 0;
         }
-        const response = this.#respond(consumer, frame);
-        if (response === null) continue; // a heartbeat reply: nothing to answer
-        if (!socket.write(response)) {
-          blocked = true;
-          conn.blockedSince = performance.now();
-          socket.pause();
-          this.emit("backpressure");
-          socket.once("drain", () => {
-            blocked = false;
-            conn.blockedSince = undefined;
-            pump();
-            if (!blocked && !failed) socket.resume();
+        const outcome = this.#handle(consumer, parsed);
+        if (outcome === null) continue; // a heartbeat reply: nothing to answer
+        if (outcome instanceof Promise) {
+          pendingOps++;
+          if (serialOp) serialPending = true;
+          void outcome.then((response) => {
+            if (response !== null) send(response);
+            settle(serialOp);
           });
+          continue;
         }
+        send(outcome);
       }
 
-      if (overflowed && !failed && !blocked && backlogHead >= backlog.length) {
+      if (overflowed && !failed && !blocked && pendingOps === 0 && backlogHead >= backlog.length) {
         // Frame boundaries can no longer be trusted, so this connection ends. Others are unaffected.
         failed = true;
         conn.closing = true;
@@ -234,7 +376,7 @@ export class BrokerServer extends EventEmitter {
       // Any inbound bytes are evidence the peer is alive.
       conn.lastInbound = performance.now();
       conn.pingSentAt = undefined;
-      if (failed) return;
+      if (failed || this.#draining) return;
       const batch = decoder.push(chunk);
       backlog.push(...batch.frames);
       if (batch.overflow) overflowed = true;
@@ -242,19 +384,39 @@ export class BrokerServer extends EventEmitter {
     });
   }
 
-  /** Heartbeats are liveness evidence only: they return null and never reach the core. */
-  #respond(consumer: string, frame: Buffer): Buffer | null {
-    const parsed = parseClientFrame(frame);
+  /**
+   * Answers one frame. Returns the response, null when there is nothing to send (a heartbeat reply,
+   * or a request abandoned because the journal failed), or a promise of either when the request
+   * is waiting for the disk. The promise never rejects.
+   */
+  #handle(consumer: string, parsed: ClientFrame): Buffer | null | Promise<Buffer | null> {
+    // Heartbeats are liveness evidence only: they never reach the core.
     if (parsed.kind === "pong") return null;
     if (!parsed.ok) return encodeError(parsed.id, parsed.code, parsed.message);
 
+    const { id } = parsed;
     try {
-      return encodeOk(parsed.id, this.#execute(consumer, parsed.request));
+      const result = this.#execute(consumer, parsed.request);
+      if (result instanceof Promise) {
+        return result.then(
+          (value) => encodeOk(id, value),
+          (err) => this.#failedFrame(id, err),
+        );
+      }
+      return encodeOk(id, result);
     } catch (err) {
-      if (err instanceof UnknownQueueError) return encodeError(parsed.id, "unknown_queue", err.message);
-      console.error("broker: internal error", err);
-      return encodeError(parsed.id, "internal_error", "internal error");
+      return this.#failedFrame(id, err);
     }
+  }
+
+  #failedFrame(id: string, err: unknown): Buffer | null {
+    if (err instanceof JournalError) {
+      this.#storageFailed(err);
+      return null;
+    }
+    if (err instanceof UnknownQueueError) return encodeError(id, "unknown_queue", err.message);
+    console.error("broker: internal error", err);
+    return encodeError(id, "internal_error", "internal error");
   }
 
   #startSweeper(): void {
@@ -308,15 +470,26 @@ export class BrokerServer extends EventEmitter {
     conn.socket.destroy();
   }
 
-  #execute(consumer: string, request: Request): WireResult {
+  #execute(consumer: string, request: Request): WireResult | Promise<WireResult> {
+    const durable = this.#durable;
     switch (request.op) {
       case "declareQueue":
+        if (durable !== undefined) return durable.declareQueue(request.queue).then(() => ({ kind: "declare_confirmed" }) as const);
         this.#core.declareQueue(request.queue);
         return { kind: "declared" };
       case "bind":
+        if (durable !== undefined) {
+          return durable.bind({ queue: request.queue, routingKey: request.routingKey }).then(() => ({ kind: "bind_confirmed" }) as const);
+        }
         this.#core.bind({ queue: request.queue, routingKey: request.routingKey });
         return { kind: "bound" };
       case "publish": {
+        if (durable !== undefined) {
+          return durable.publish({ routingKey: request.routingKey, payload: request.payload }).then((published) => {
+            if (published.kind === "rejected") this.#observer?.publishRejected?.(published.reason);
+            return published;
+          });
+        }
         const result = this.#core.publish({ routingKey: request.routingKey, payload: request.payload });
         switch (result.kind) {
           case "enqueued":
@@ -324,6 +497,7 @@ export class BrokerServer extends EventEmitter {
           case "unroutable":
             return { kind: "unroutable" };
           case "rejected":
+            this.#observer?.publishRejected?.(result.reason);
             return { kind: "rejected", reason: result.reason };
         }
         break;
@@ -348,6 +522,7 @@ export class BrokerServer extends EventEmitter {
         break;
       }
       case "acknowledge":
+        if (durable !== undefined) return durable.acknowledge({ queue: request.queue, consumer, deliveryId: request.deliveryId });
         return this.#core.acknowledge({ queue: request.queue, consumer, deliveryId: request.deliveryId });
     }
   }
