@@ -14,7 +14,7 @@
 // `ack_confirmed` means the queue copy is complete.
 import { randomBytes } from "node:crypto";
 import { BrokerClient, ConnectionClosedError } from "@broker/sdk";
-import { runHandler, HANDLER_NAME, type HandlerResult, type JobEnvelope } from "./handlers.ts";
+import { runHandler, parseRunJob, HANDLER_NAME, type HandlerResult, type JobEnvelope } from "./handlers.ts";
 
 export type RunState = "ready" | "held" | "requeueing" | "completed" | "failed" | "expired" | "ended";
 
@@ -63,7 +63,8 @@ export interface RunManagerOptions {
 
 const SURVIVOR_CLAIM_ATTEMPTS = 100;
 const SURVIVOR_CLAIM_EVERY_MS = 50;
-const DRAIN_LIMIT = 50;
+const LANE_CHECK_LIMIT = 50;
+const REQUEUE_SETTLE_MS = 150;
 
 const laneQueue = (lane: number) => `demo.echo.lane${lane}`;
 
@@ -173,6 +174,9 @@ class Run {
         this.#workerA = worker;
         const claimed = await worker.claim({ queue: this.queue });
         if (claimed.kind !== "delivery") throw new RunError(502, `Worker A could not claim the confirmed message (${claimed.kind}).`);
+        // Ownership check: the lane should hold only this run's message. If it does not, take nothing from it
+        // (closing this connection returns the copy to ready untouched) and stop without showing its payload.
+        if (claimed.messageId !== this.messageId) throw new RunError(500, "The lane held a message that does not belong to this run.");
         this.deliveries.push({ deliveryId: claimed.deliveryId, worker: "A" });
         this.state = "held";
       } catch (err) {
@@ -276,6 +280,8 @@ export class RunManager {
   readonly #runs = new Map<string, Run>();
   #admin: BrokerClient | undefined;
   #closed = false;
+  /** Jobs found without a live owner and acknowledged unrun (see #prepareLane). Counted since this process started. */
+  abandoned = 0;
 
   constructor(options: RunManagerOptions) {
     this.tcp = options.tcp;
@@ -295,6 +301,10 @@ export class RunManager {
     return { lanes: this.#laneCount, maxPayloadBytes: this.maxPayloadBytes, idleSeconds: Math.round(this.idleMs / 1000) };
   }
 
+  get status() {
+    return { ...this.limits, activeRuns: this.activeRuns, abandonedJobs: this.abandoned };
+  }
+
   async #adminClient(): Promise<BrokerClient> {
     if (this.#admin === undefined) {
       const client = await BrokerClient.connect(this.tcp);
@@ -306,22 +316,44 @@ export class RunManager {
     return this.#admin;
   }
 
-  async #drain(lane: number): Promise<void> {
-    const admin = await this.#adminClient();
-    for (let i = 0; i < DRAIN_LIMIT; i++) {
-      const claimed = await admin.claim({ queue: laneQueue(lane) });
-      if (claimed.kind !== "delivery") {
-        if (claimed.kind === "empty" && i < DRAIN_LIMIT - 1) {
+  /**
+   * Lane hygiene, run when a lane is taken and again when its run ends. A lane belongs to at most one run, so
+   * at those moments any demo-run job still in it is abandoned: its owner (a visitor session that ended, or
+   * that died with a previous process) can no longer receive a result. The explicit outcome for such a job is:
+   * it is acknowledged WITHOUT running the handler and the fact is logged (job ID and message ID only, never
+   * the payload). The broker records an ordinary completion; nothing is purged.
+   *
+   * Anything that is not recognizably a demo-run job is left exactly as it is: the lane is quarantined and not
+   * used. Inspection uses its own short-lived connection, so a message claimed and not acknowledged goes back
+   * to ready when that connection closes.
+   */
+  async #prepareLane(lane: number, settle: boolean): Promise<"clean" | "quarantined"> {
+    const queue = laneQueue(lane);
+    const inspector = await BrokerClient.connect(this.tcp);
+    try {
+      for (let i = 0; i < LANE_CHECK_LIMIT; i++) {
+        let claimed = await inspector.claim({ queue });
+        if (claimed.kind === "empty" && settle) {
           // A closed connection's copy is requeued when the broker notices the close; look once more shortly.
-          await new Promise((resolve) => setTimeout(resolve, 100));
-          const again = await admin.claim({ queue: laneQueue(lane) });
-          if (again.kind !== "delivery") return;
-          await admin.acknowledge({ queue: laneQueue(lane), deliveryId: again.deliveryId });
-          continue;
+          await new Promise((resolve) => setTimeout(resolve, REQUEUE_SETTLE_MS));
+          claimed = await inspector.claim({ queue });
         }
-        return;
+        if (claimed.kind !== "delivery") return "clean";
+        const owned = parseRunJob(claimed.payload);
+        if (owned === undefined) {
+          this.#log(`visitor demo: lane ${lane} holds a message that is not a demo-run job (message ${claimed.messageId}); leaving it untouched and not using this lane`);
+          return "quarantined";
+        }
+        const ack = await inspector.acknowledge({ queue, deliveryId: claimed.deliveryId });
+        if (ack.kind === "ack_confirmed") {
+          this.abandoned++;
+          this.#log(`visitor demo: abandoned job ${owned.jobId} (message ${claimed.messageId}) found in lane ${lane}; its visitor run is gone, so it was acknowledged without running the handler`);
+        }
       }
-      await admin.acknowledge({ queue: laneQueue(lane), deliveryId: claimed.deliveryId });
+      this.#log(`visitor demo: lane ${lane} still held jobs after ${LANE_CHECK_LIMIT} checks; not using this lane`);
+      return "quarantined";
+    } finally {
+      await inspector.close().catch(() => {});
     }
   }
 
@@ -329,23 +361,29 @@ export class RunManager {
   async create(): Promise<Run> {
     if (this.#closed) throw new RunError(503, "The demo is shutting down.");
     let lane = 0;
-    for (let i = 1; i <= this.#laneCount; i++) {
-      if (!this.#busyLanes.has(i)) {
-        lane = i;
-        break;
+    let quarantined = 0;
+    for (let i = 1; i <= this.#laneCount && lane === 0; i++) {
+      if (this.#busyLanes.has(i)) continue;
+      this.#busyLanes.add(i); // claimed before any await, so concurrent creates cannot take the same lane
+      try {
+        const admin = await this.#adminClient();
+        await admin.declareQueue(laneQueue(i));
+        await admin.bind({ queue: laneQueue(i), routingKey: laneQueue(i) });
+        // Whatever a previous run or process left here (for example recovered from the journal after a restart) is classified.
+        if ((await this.#prepareLane(i, false)) === "clean") {
+          lane = i;
+          break;
+        }
+        quarantined++;
+        this.#busyLanes.delete(i);
+      } catch (err) {
+        this.#busyLanes.delete(i);
+        throw new RunError(502, `Could not prepare a lane: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    if (lane === 0) throw new RunError(409, `All ${this.#laneCount} demo lanes are in use. Try again shortly.`, 15);
-    this.#busyLanes.add(lane);
-    try {
-      const admin = await this.#adminClient();
-      await admin.declareQueue(laneQueue(lane));
-      await admin.bind({ queue: laneQueue(lane), routingKey: laneQueue(lane) });
-      // Anything left in the lane (for example recovered from the journal after a restart) belongs to no run.
-      await this.#drain(lane);
-    } catch (err) {
-      this.#busyLanes.delete(lane);
-      throw new RunError(502, `Could not prepare a lane: ${err instanceof Error ? err.message : String(err)}`);
+    if (lane === 0) {
+      if (quarantined > 0) throw new RunError(503, "The demo lane holds a message that is not demo work, so it is not being used. The operator needs to look at it.");
+      throw new RunError(409, `All ${this.#laneCount} demo lanes are in use. Try again shortly.`, 15);
     }
     const run = new Run(this, lane);
     this.#runs.set(run.token, run);
@@ -368,7 +406,7 @@ export class RunManager {
 
   async releaseLane(lane: number): Promise<void> {
     try {
-      await this.#drain(lane);
+      await this.#prepareLane(lane, true);
     } catch (err) {
       this.#log(`lane ${lane} drain failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {

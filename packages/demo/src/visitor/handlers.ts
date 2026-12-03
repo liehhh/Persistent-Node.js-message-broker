@@ -30,3 +30,22 @@ export function runHandler(job: JobEnvelope, worker: HandlerResult["handledBy"])
     handledAt: new Date().toISOString(),
   };
 }
+
+const RUN_JOB_ID = /^visit-([0-9a-f]{12})$/;
+
+/**
+ * Ownership of a lane message, read from the bytes the demo itself published: an envelope for the supported
+ * handler whose job ID names a visitor run. Anything else is not demo-run work and is never touched.
+ */
+export function parseRunJob(payload: Uint8Array): { readonly jobId: string; readonly runId: string } | undefined {
+  try {
+    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(payload));
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+    const job = value as Record<string, unknown>;
+    if (job["handler"] !== HANDLER_NAME || typeof job["jobId"] !== "string" || !("input" in job)) return undefined;
+    const match = RUN_JOB_ID.exec(job["jobId"]);
+    return match === null ? undefined : { jobId: job["jobId"], runId: match[1]! };
+  } catch {
+    return undefined;
+  }
+}

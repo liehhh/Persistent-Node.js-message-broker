@@ -72,7 +72,7 @@ export interface TimelineQuery {
 }
 
 /** Fetches the timeline when the query changes or the broker reports newer events (`latestSeq`). Keeps the previous result meanwhile. */
-export function useTimeline(query: TimelineQuery | undefined, latestSeq: number | undefined): { data: TimelineResponse | undefined; error: string | undefined } {
+export function useTimeline(query: TimelineQuery | undefined, latestSeq: number | undefined, refresh = 0): { data: TimelineResponse | undefined; error: string | undefined } {
   const [data, setData] = useState<TimelineResponse>();
   const [error, setError] = useState<string>();
   const request = useRef(0);
@@ -97,7 +97,7 @@ export function useTimeline(query: TimelineQuery | undefined, latestSeq: number 
         if (mine === request.current) setError(err instanceof Error ? err.message : String(err));
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, latestSeq]);
+  }, [key, latestSeq, refresh]);
 
   return { data, error };
 }

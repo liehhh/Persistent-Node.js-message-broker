@@ -81,7 +81,7 @@ export function createVisitorPlugin(context: PluginContext, options: PluginOptio
       const run = await manager.create();
       return send(res, 201, { token: run.token, run: run.view(), limits: manager.limits });
     }
-    if (url === "/limits" && method === "GET") return send(res, 200, { ...manager.limits, activeRuns: manager.activeRuns });
+    if (url === "/limits" && method === "GET") return send(res, 200, manager.status);
 
     const tokenHeader = req.headers["x-run-token"];
     const run: Run | undefined = manager.get(typeof tokenHeader === "string" ? tokenHeader : undefined);

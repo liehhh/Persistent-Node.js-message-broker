@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { TimelineEvent } from "./api.ts";
 import { useTimeline } from "./api.ts";
+import { FlowDiagram } from "./FlowDiagram.tsx";
 import { formatClock, shortId } from "./format.ts";
 
 interface RunView {
@@ -67,6 +68,7 @@ export function TracePage({ latestSeq }: { latestSeq: number | undefined }) {
   const [busy, setBusy] = useState<string>();
   const [problem, setProblem] = useState<string>();
   const [now, setNow] = useState(Date.now());
+  const [bump, setBump] = useState(0);
 
   const forget = useCallback(() => {
     sessionStorage.removeItem(TOKEN_KEY);
@@ -95,13 +97,14 @@ export function TracePage({ latestSeq }: { latestSeq: number | undefined }) {
 
   const maxBytes = run?.limits.maxPayloadBytes ?? FALLBACK_MAX_BYTES;
   const invalid = useMemo(() => validate(payload, maxBytes), [payload, maxBytes]);
-  const { data: trace, error: traceError } = useTimeline(run?.messageId ? { messageId: run.messageId, limit: 100 } : undefined, latestSeq);
+  const { data: trace, error: traceError } = useTimeline(run?.messageId ? { messageId: run.messageId, limit: 100 } : undefined, latestSeq, bump);
 
   const act = async (label: string, action: () => Promise<void>) => {
     setBusy(label);
     setProblem(undefined);
     try {
       await action();
+      setBump((n) => n + 1); // fetch the events this action just caused without waiting for the next live snapshot
     } catch (err) {
       setProblem(err instanceof Error ? err.message : String(err));
       await refresh();
@@ -131,6 +134,8 @@ export function TracePage({ latestSeq }: { latestSeq: number | undefined }) {
 
   const sent = run?.messageId != null;
   const events = trace?.events ?? [];
+  // Mount the diagram once the run (and its events) are known, so a reload shows the current state instead of replaying it.
+  const flowReady = token === null || (run !== undefined && (run.messageId === null || trace !== undefined));
   const workerOf = (deliveryId: string | null) => run?.deliveries.find((d) => d.deliveryId === deliveryId)?.worker;
 
   return (
@@ -168,16 +173,27 @@ export function TracePage({ latestSeq }: { latestSeq: number | undefined }) {
         {problem !== undefined && <p className="note error" role="alert">{problem}</p>}
       </section>
 
+      {flowReady && (
+        <section className="panel flow-panel" aria-labelledby="flow-title">
+          <h3 id="flow-title">2. Follow your message</h3>
+          <FlowDiagram
+            facts={{ queue: run?.queue ?? "demo.echo", deliveries: run?.deliveries ?? [], result: run?.result ?? null, submitted: sent || busy === "send" }}
+            events={events}
+            messageId={run?.messageId ?? null}
+            runKey={run?.messageId ?? null}
+            controls={run !== undefined && sent ? <Controls run={run} busy={busy} onFinish={() => step("finish", "/visit/runs/current/finish")} onDisconnect={() => step("disconnect", "/visit/runs/current/disconnect")} /> : null}
+          />
+        </section>
+      )}
+
       {sent && run !== undefined && (
         <>
-          <Controls run={run} busy={busy} onFinish={() => step("finish", "/visit/runs/current/finish")} onDisconnect={() => step("disconnect", "/visit/runs/current/disconnect")} />
-
-          <section className="panel" aria-labelledby="trace-title" aria-live="polite">
-            <h3 id="trace-title">2. What the broker observed</h3>
+          <details className="panel timeline">
+            <summary><h3 id="trace-title">What the broker observed (detailed timeline)</h3></summary>
             <p className="muted small">
               Message <span className="mono" title={run.messageId ?? ""}>{run.messageId}</span> on queue <span className="mono">{run.queue}</span>
             </p>
-            <ol className="steps">
+            <ol className="steps" aria-live="polite">
               {rows(run, events, workerOf).map((row) => (
                 <li key={row.key} className={`step ${row.tone}`}>
                   <time>{row.at === null ? "" : formatClock(row.at)}</time>
@@ -193,13 +209,13 @@ export function TracePage({ latestSeq }: { latestSeq: number | undefined }) {
               )}
             </ol>
             {traceError !== undefined && <p className="note error" role="alert">Could not load the trace: {traceError}</p>}
-          </section>
+          </details>
 
           {run.result !== null && (
             <section className="panel" aria-labelledby="result-title">
               <h3 id="result-title">3. Handler result</h3>
               <p className="muted small">
-                Produced by {run.result.handledBy} running <code>{run.result.handler}</code>. That is the worker's own work. The queue copy is complete only once the broker's durable acknowledgement appears in the trace above{run.acknowledged ? " (it did)" : ""}.
+                Produced by {run.result.handledBy} running <code>{run.result.handler}</code>. That is the worker's own work. The queue copy is complete only once the broker's durable acknowledgement appears in the diagram and timeline above{run.acknowledged ? " (it did)" : ""}.
               </p>
               <pre className="result">{JSON.stringify(run.result, null, 2)}</pre>
             </section>
@@ -226,22 +242,18 @@ export function TracePage({ latestSeq }: { latestSeq: number | undefined }) {
 }
 
 function Controls({ run, busy, onFinish, onDisconnect }: { run: RunView; busy: string | undefined; onFinish: () => void; onDisconnect: () => void }) {
-  if (run.state === "held" || run.state === "requeueing") {
-    return (
-      <section className="panel emphasis" aria-labelledby="control-title">
-        <h3 id="control-title">Worker A is holding your message</h3>
-        <p>
-          Worker A claimed it and is <strong>paused before running the handler</strong> (a deliberate demo hold point). The broker still owes this message: it is in flight, not complete.
-        </p>
-        <div className="actions">
-          <button className="primary" onClick={onFinish} disabled={busy !== undefined || run.state !== "held"}>{busy === "finish" ? "Finishing…" : "Finish job"}</button>
-          <button className="danger" onClick={onDisconnect} disabled={busy !== undefined || run.state !== "held"}>{busy === "disconnect" ? "Disconnecting…" : "Simulate disconnect"}</button>
-        </div>
-        <p className="muted small">Simulate disconnect closes worker A's real TCP connection. The broker notices, returns the message to ready, and worker B claims it.</p>
-      </section>
-    );
-  }
-  return null;
+  if (run.state !== "held" && run.state !== "requeueing") return null;
+  return (
+    <div className="flow-controls">
+      <div className="actions">
+        <button className="primary" onClick={onFinish} disabled={busy !== undefined || run.state !== "held"}>{busy === "finish" ? "Finishing…" : "Finish job"}</button>
+        <button className="danger" onClick={onDisconnect} disabled={busy !== undefined || run.state !== "held"}>{busy === "disconnect" ? "Disconnecting…" : "Simulate disconnect"}</button>
+      </div>
+      <p className="muted small">
+        Worker A is <strong>paused before running the handler</strong> (a deliberate demo hold point); the broker still owes this message. Simulate disconnect closes worker A's real TCP connection, so the broker returns the message to ready and worker B claims it.
+      </p>
+    </div>
+  );
 }
 
 interface Row {
