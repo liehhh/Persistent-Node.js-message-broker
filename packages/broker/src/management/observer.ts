@@ -41,8 +41,9 @@ export interface ObserverOptions {
   readonly maxAgeMs?: number;
   readonly demoControlsUrl?: string;
   /**
-   * Queues that belong to a private integration. Their copies still count in every aggregate (counters, gauges,
-   * rates) but never appear in the queue list, the connection list or the activity timeline, which are public.
+   * Queues that belong to a private integration. They are shown publicly only through an explicit allowlist:
+   * the queue name, its counts and oldest-ready age, and timeline events reduced to time, kind and attempt number.
+   * Their message IDs, delivery IDs, connection labels and connections are never exposed.
    */
   readonly privateQueues?: ReadonlySet<string>;
 }
@@ -96,6 +97,8 @@ export class BrokerObserver implements ServerObserver {
   readonly #labels = new Map<string, string>();
   /** Connections that were granted a delivery of a private queue. Hidden from the public connection list and timeline. */
   readonly #privateConsumers = new Set<string>();
+  /** Attempt number of each delivery of a private queue that is still held, so its requeue or completion can name the attempt. Bounded by what is in flight. */
+  readonly #privateAttempts = new Map<string, number>();
   #nextLabel = 1;
 
   #cache: { at: number; snapshot: Snapshot } | undefined;
@@ -139,8 +142,9 @@ export class BrokerObserver implements ServerObserver {
   published(event: { messageId: string; queues: readonly string[] }): void {
     this.#publishes++;
     this.#publishedCopies += event.queues.length;
-    if (this.#allPrivate(event.queues)) return this.#changed();
-    this.#record("publish", { queues: event.queues, messageId: event.messageId });
+    const publicQueues = event.queues.filter((q) => !this.#isPrivate(q));
+    for (const queue of event.queues) if (this.#isPrivate(queue)) this.#recordPrivate("publish", queue, {});
+    if (publicQueues.length > 0) this.#record("publish", { queues: publicQueues, messageId: event.messageId });
   }
 
   claimed(event: { queue: string; messageId: string; deliveryId: string; consumer: string; attempt: number; redelivered: boolean }): void {
@@ -153,20 +157,21 @@ export class BrokerObserver implements ServerObserver {
     }
     if (this.#isPrivate(event.queue)) {
       this.#privateConsumers.add(event.consumer);
-      return this.#changed();
+      this.#privateAttempts.set(event.deliveryId, event.attempt);
+      return this.#recordPrivate("claim", event.queue, { attempt: event.attempt, redelivered: event.redelivered });
     }
     this.#record("claim", { queues: [event.queue], messageId: event.messageId, deliveryId: event.deliveryId, attempt: event.attempt, redelivered: event.redelivered, connection: this.#label(event.consumer) });
   }
 
   requeued(event: { queue: string; messageId: string; deliveryId: string; consumer: string }): void {
     this.#requeuedCopies++;
-    if (this.#isPrivate(event.queue)) return this.#changed();
+    if (this.#isPrivate(event.queue)) return this.#recordPrivate("requeue", event.queue, { attempt: this.#takePrivateAttempt(event.deliveryId) });
     this.#record("requeue", { queues: [event.queue], messageId: event.messageId, deliveryId: event.deliveryId, connection: this.#label(event.consumer) });
   }
 
   completed(event: { queue: string; messageId: string; deliveryId: string; consumer: string }): void {
     this.#completedCopies++;
-    if (this.#isPrivate(event.queue)) return this.#changed();
+    if (this.#isPrivate(event.queue)) return this.#recordPrivate("complete", event.queue, { attempt: this.#takePrivateAttempt(event.deliveryId) });
     this.#record("complete", { queues: [event.queue], messageId: event.messageId, deliveryId: event.deliveryId, connection: this.#label(event.consumer) });
   }
 
@@ -239,8 +244,22 @@ export class BrokerObserver implements ServerObserver {
     return this.#options.privateQueues?.has(queue) ?? false;
   }
 
-  #allPrivate(queues: readonly string[]): boolean {
-    return queues.length > 0 && queues.every((q) => this.#isPrivate(q));
+  #takePrivateAttempt(deliveryId: string): number | undefined {
+    const attempt = this.#privateAttempts.get(deliveryId);
+    this.#privateAttempts.delete(deliveryId);
+    return attempt;
+  }
+
+  /**
+   * The only way an event of a private queue reaches the public timeline. The allowlist is this signature:
+   * kind, queue name, attempt and redelivered. No message ID, delivery ID or connection label is passed on.
+   */
+  #recordPrivate(kind: "publish" | "claim" | "requeue" | "complete", queue: string, fields: { attempt?: number | undefined; redelivered?: boolean }): void {
+    this.#record(kind, {
+      queues: [queue],
+      ...(fields.attempt !== undefined ? { attempt: fields.attempt } : {}),
+      ...(fields.redelivered !== undefined ? { redelivered: fields.redelivered } : {}),
+    });
   }
 
   #label(consumer: string): string {
@@ -314,8 +333,10 @@ export class BrokerObserver implements ServerObserver {
       if (q.oldestReadyVisibleAt === null) oldestReady = { state: "none" };
       else if (q.oldestReadyVisibleAt === undefined) oldestReady = { state: "unavailable" };
       else oldestReady = { state: "known", ageMs: Math.max(0, now - q.oldestReadyVisibleAt) };
+      // An explicit allowlist: counts and ages only, built field by field. A private queue is marked so the console can say so.
       return {
         name: q.name,
+        ...(this.#isPrivate(q.name) ? { private: true as const } : {}),
         ready: q.ready,
         inFlight: q.inFlight,
         completing: q.completing,
@@ -393,7 +414,7 @@ export class BrokerObserver implements ServerObserver {
       gauges,
       rates,
       confirmLatency: this.#options.mode === "durable" ? { count: this.#confirmCount, sumSeconds: this.#confirmSumSeconds } : null,
-      queues: queues.filter((q) => !this.#isPrivate(q.name)),
+      queues,
       connections,
       timeline: this.#meta(),
     };

@@ -56,7 +56,7 @@ process.env["BROKER_DATA_DIR"] = dataDir;
 process.env["BROKER_MANAGEMENT_HOST"] = "0.0.0.0";
 process.env["BROKER_MANAGEMENT_PORT"] = port;
 process.env["BROKER_MANAGEMENT_PLUGIN"] = fileURLToPath(new URL("./production-plugin.ts", import.meta.url));
-process.env["BROKER_PRIVATE_QUEUES"] ||= "interviewer-ai"; // counted in aggregates, hidden from the public queue list, connection list and activity feed
+process.env["BROKER_PRIVATE_QUEUES"] ||= "interviewer-ai"; // shown publicly only as an allowlisted view: counts, ages, event kinds, attempts
 if (publicOrigin) process.env["BROKER_MANAGEMENT_PUBLIC_ORIGIN"] = publicOrigin;
 else console.warn("start-production: WARNING no PUBLIC_ORIGIN (or RAILWAY_PUBLIC_DOMAIN): browsers using a public hostname will get 421. Set PUBLIC_ORIGIN.");
 

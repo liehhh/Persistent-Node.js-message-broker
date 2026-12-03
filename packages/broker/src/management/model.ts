@@ -32,6 +32,8 @@ export type OldestReady =
 
 export interface QueueView {
   readonly name: string;
+  /** Present on a queue that belongs to a private integration: only this view of it is public (counts and ages, never payloads or identifiers). */
+  readonly private?: true;
   /** Claimable now. */
   readonly ready: number;
   /** Claimed, not yet acknowledged. */

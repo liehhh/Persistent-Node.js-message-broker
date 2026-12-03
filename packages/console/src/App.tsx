@@ -109,6 +109,11 @@ function Summary({ snapshot }: { snapshot: Snapshot }) {
         <div><dt>Redeliveries seen</dt><dd>{number.format(totals.redeliveries)} <small>since start</small></dd></div>
         {meanConfirmMs !== null && <div><dt>Mean durable confirm</dt><dd>{meanConfirmMs.toFixed(2)} <small>ms (broker-side)</small></dd></div>}
       </dl>
+      {snapshot.queues.some((q) => q.private) && (
+        <p className="muted small">
+          Ready and In flight are broker-wide: they include the private integration queue{snapshot.queues.filter((q) => q.private).length > 1 ? "s" : ""} <span className="mono">{snapshot.queues.filter((q) => q.private).map((q) => q.name).join(", ")}</span>, listed in the table below with the same definitions. Only counts, ages and event types of that queue are sent to this page, never its payloads or identifiers.
+        </p>
+      )}
       {broker.recovered !== null && (
         <p className="muted small">
           Recovered at start (generation {broker.recovered.generation}): {number.format(broker.recovered.copies)} queue copies from {number.format(broker.recovered.messages)} messages still owed. Activity below is process-local: the journal cannot say who held what before the restart.
@@ -164,6 +169,7 @@ function QueueTable({ snapshot, selected, onSelect }: { snapshot: Snapshot; sele
                   <tr key={q.name} className={q.name === selected ? "selected" : ""}>
                     <td>
                       <button className="link queue-name" aria-pressed={q.name === selected} onClick={() => onSelect(q.name)}>{q.name}</button>
+                      {q.private === true && <small className="tag" title="A private integration queue. This page receives only its counts, ages and event types."> private</small>}
                     </td>
                     <td>{queueStatus(q)}</td>
                     <td className="num">{number.format(q.ready)}</td>
@@ -191,7 +197,23 @@ function QueueTable({ snapshot, selected, onSelect }: { snapshot: Snapshot; sele
   );
 }
 
-function eventText(event: TimelineEvent, mode: "durable" | "memory"): string {
+function eventText(event: TimelineEvent, mode: "durable" | "memory", isPrivate = false): string {
+  if (isPrivate) {
+    // The broker can say a connection closed, not why: a lease expiry closes the connection, so does a crash.
+    const attempt = event.attempt === null ? "" : `, attempt ${event.attempt}`;
+    switch (event.kind) {
+      case "publish":
+        return mode === "durable" ? "Published (durably confirmed)" : "Published (in memory only)";
+      case "claim":
+        return event.redelivered ? `Claimed again${attempt} (redelivery)` : `Claimed${attempt}`;
+      case "requeue":
+        return `Returned to ready${attempt}: lease expired or its connection closed`;
+      case "complete":
+        return `Broker acknowledged${attempt}${mode === "durable" ? "" : " (in memory only)"}`;
+      case "disconnect":
+        return "Connection closed";
+    }
+  }
   switch (event.kind) {
     case "publish":
       return `${mode === "durable" ? "Published (confirmed)" : "Published"} to ${event.queues.join(", ")}`;
@@ -223,6 +245,8 @@ function Activity({ snapshot, selection, onSelectMessage, onClearMessage }: { sn
   const query = useMemo(() => (messageId !== undefined ? { messageId, limit: 200 } : queue !== undefined ? { queue, limit: 60 } : undefined), [messageId, queue]);
   const { data, error } = useTimeline(query, latestSeq);
   const mode = snapshot.broker.mode;
+  const privateNames = new Set(snapshot.queues.filter((q) => q.private).map((q) => q.name));
+  const selectedPrivate = queue !== undefined && privateNames.has(queue);
 
   if (queue === undefined && messageId === undefined) {
     return (
@@ -250,13 +274,18 @@ function Activity({ snapshot, selection, onSelectMessage, onClearMessage }: { sn
             {[...events].reverse().map((event) => (
               <li key={event.seq}>
                 <time>{formatClock(event.at)}</time>
-                <span className={`kind kind-${event.kind}`}>{eventText(event, mode)}</span>
+                <span className={`kind kind-${event.kind}`}>{eventText(event, mode, event.queues.some((n) => privateNames.has(n)))}</span>
                 {event.messageId !== null && <button className="link mono" title={event.messageId} onClick={() => onSelectMessage(event.messageId!)}>{shortId(event.messageId)}</button>}
                 {event.connection !== null && <span className="muted">{event.connection}</span>}
               </li>
             ))}
           </ol>
           {data !== undefined && events.length === 0 && <p className="state">No activity in this queue since this process started.</p>}
+          {selectedPrivate && (
+            <p className="muted small">
+              This is a private integration queue: only the time, event type and attempt number are shown, never payloads or identifiers. “Broker acknowledged” means the broker durably recorded the queue copy as complete. It does not say whether the job's work, such as generating a report, succeeded.
+            </p>
+          )}
         </>
       )}
       {data === undefined && error === undefined && <p className="muted">Loading…</p>}

@@ -128,6 +128,8 @@ If either token is missing, or invalid (too short, or equal), the endpoints are 
 
 The base URL is the service's public origin (`PUBLIC_ORIGIN`), over HTTPS.
 
-## What stays out of public surfaces
+## What the public Operations page shows
 
-The queue name, its jobs and its connections do not appear in `/api/snapshot`, `/api/queues`, `/api/connections`, the SSE stream or `/api/timeline`, so they are not in the walkthrough's feed. The broker's aggregate counters (`/metrics`, snapshot totals and gauges) still count this queue's publishes, claims, completions, redeliveries and requeues, with no per-queue label. Tokens and receipts are not logged: the log records only lease events by `jobId`. A receipt exists in memory only as a SHA-256 digest.
+The Operations page lists `interviewer-ai` (marked "private") from real broker state, with the same definitions as every queue: ready, in flight, outstanding, workers holding deliveries and oldest-ready age. The row stays visible when the queue is idle. The broker-wide Ready and In flight totals include it. Selecting the row shows Recent activity: time, event type and attempt number for durable publish, claim, return to ready (the lease expired or its connection closed; the broker cannot tell which) and "Broker acknowledged". That last label means the queue copy's completion is durably recorded. It says nothing about whether the worker's own work succeeded. History is process-local, bounded by the usual timeline limits, and starts when the process started.
+
+The server builds this view from an explicit allowlist (queue name, counts, ages, event kind, attempt number) and applies it to `/api/snapshot`, `/api/queues`, `/api/timeline` and the SSE stream. Payloads, `interviewId`, `jobId`, message and delivery IDs, receipts, tokens and connection labels are not sent to the browser for this queue, and its connections are not listed. Public access stays read-only. Tokens and receipts are not logged: the log records only lease events by `jobId`. A receipt exists in memory only as a SHA-256 digest.

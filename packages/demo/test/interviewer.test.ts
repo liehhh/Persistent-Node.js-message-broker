@@ -126,15 +126,25 @@ test("durable publish, claim and ack; credentials gate each route; nothing priva
   assert.equal((await ack(claimed.body.receipt)).body.status, "already_acknowledged", "a retried ack is harmless");
   assert.equal((await claim()).status, 204, "a completed job is never delivered again");
 
-  // Public surfaces: aggregates count it, but the queue, its connection and its events are not listed, and no secret leaks.
+  // Public surfaces: an allowlisted view of the queue (counts, ages, event kinds, attempts), and no identifier, payload or secret.
   const snapshot = (await (await fetch(`${base}/api/snapshot`)).json()) as any;
   assert.equal(snapshot.totals.publishes, 1);
   assert.equal(snapshot.totals.completedCopies, 1);
-  assert.ok(!snapshot.queues.some((q: any) => q.name === "interviewer-ai"));
+  const row = snapshot.queues.find((q: any) => q.name === "interviewer-ai");
+  assert.deepEqual(Object.keys(row).sort(), ["completing", "inFlight", "name", "oldestReady", "outstanding", "private", "ready", "workersHoldingDeliveries"]);
+  assert.deepEqual([row.private, row.ready, row.inFlight, row.outstanding, row.workersHoldingDeliveries], [true, 0, 0, 0, 0]);
   assert.equal(snapshot.connections.filter((c: any) => c.claims > 0).length, 0, "the claiming connection is not listed");
-  const timeline = await (await fetch(`${base}/api/timeline?limit=1000`)).text();
-  const shared = [JSON.stringify(snapshot), timeline, await (await fetch(`${base}/metrics`)).text(), await (await fetch(`${base}/api/timeline?queue=interviewer-ai`)).text(), await (await fetch(`${base}/api/queues`)).text()].join("\n");
-  for (const secret of [PRODUCER, WORKER, claimed.body.receipt, "SECRET-TRANSCRIPT", "interviewer-ai", "job-100", published.body.messageId]) {
+  const events = ((await (await fetch(`${base}/api/timeline?queue=interviewer-ai`)).json()) as any).events;
+  assert.deepEqual(events.map((e: any) => [e.kind, e.attempt]), [["publish", null], ["claim", 1], ["complete", 1]]);
+  for (const e of events) assert.deepEqual([e.messageId, e.deliveryId, e.connection, e.queues], [null, null, null, ["interviewer-ai"]]);
+  const sse = await fetch(`${base}/api/events`);
+  const reader = sse.body!.getReader();
+  const decoder = new TextDecoder();
+  const frame = decoder.decode((await reader.read()).value) + decoder.decode((await reader.read()).value);
+  await reader.cancel();
+  const shared = [JSON.stringify(snapshot), frame, await (await fetch(`${base}/api/timeline?limit=1000`)).text(), await (await fetch(`${base}/metrics`)).text(), await (await fetch(`${base}/api/queues`)).text()].join(" ");
+  assert.ok(frame.includes('"interviewer-ai"'), "the SSE frame carries the same projected queue");
+  for (const secret of [PRODUCER, WORKER, claimed.body.receipt, "SECRET-TRANSCRIPT", "job-100", "iv-1", published.body.messageId]) {
     assert.ok(!shared.includes(secret), `public surfaces must not contain ${secret.slice(0, 12)}`);
   }
   assert.ok(!logs.join("\n").includes(PRODUCER) && !logs.join("\n").includes(WORKER) && !logs.join("\n").includes(claimed.body.receipt), "no secret or receipt in logs");
