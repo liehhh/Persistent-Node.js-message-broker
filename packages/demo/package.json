@@ -9,6 +9,13 @@
     "demo": "node src/run-demo.ts",
     "test": "node --test \"test/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json",
-    "build": "tsc -p tsconfig.build.json"
+    "build": "tsc -p tsconfig.build.json",
+    "demo:tcp": "node src/run-tcp-demo.ts"
+  },
+  "devDependencies": {
+    "@broker/broker": "workspace:*"
+  },
+  "dependencies": {
+    "@broker/sdk": "workspace:*"
   }
 }

@@ -11,7 +11,8 @@
     "test": "pnpm -r --if-present test",
     "demo": "pnpm --filter @broker/demo demo",
     "broker": "pnpm --filter @broker/broker start",
-    "console": "pnpm --filter @broker/console dev"
+    "console": "pnpm --filter @broker/console dev",
+    "demo:tcp": "pnpm --filter @broker/demo demo:tcp"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

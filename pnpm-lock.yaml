@@ -15,7 +15,15 @@ importers:
         specifier: ^7.0.2
         version: 7.0.2
 
-  packages/broker: {}
+  packages/broker:
+    dependencies:
+      '@broker/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+    devDependencies:
+      '@broker/sdk':
+        specifier: workspace:*
+        version: link:../sdk
 
   packages/console:
     dependencies:
@@ -39,9 +47,23 @@ importers:
         specifier: ^8.4.1
         version: 8.4.1(@types/node@26.6.11)
 
-  packages/demo: {}
+  packages/demo:
+    dependencies:
+      '@broker/sdk':
+        specifier: workspace:*
+        version: link:../sdk
+    devDependencies:
+      '@broker/broker':
+        specifier: workspace:*
+        version: link:../broker
 
-  packages/sdk: {}
+  packages/protocol: {}
+
+  packages/sdk:
+    dependencies:
+      '@broker/protocol':
+        specifier: workspace:*
+        version: link:../protocol
 
 packages:
 

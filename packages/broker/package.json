@@ -5,7 +5,17 @@
   "type": "module",
   "scripts": {
     "start": "node src/main.ts",
+    "test": "node --test \"test/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json",
     "build": "tsc -p tsconfig.build.json"
+  },
+  "exports": {
+    "./main": "./src/main.ts"
+  },
+  "dependencies": {
+    "@broker/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@broker/sdk": "workspace:*"
   }
 }

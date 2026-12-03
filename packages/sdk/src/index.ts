@@ -1,3 +1,11 @@
-// Package boundary for the TypeScript client SDK.
-// Intentionally empty: the client protocol does not exist yet.
-export {};
+export { MAX_PAYLOAD_BYTES, type RejectReason } from "@broker/protocol";
+export {
+  BrokerClient,
+  BrokerError,
+  ClientOverloadedError,
+  ConnectionClosedError,
+  type AcknowledgeResult,
+  type ClaimResult,
+  type ConnectOptions,
+  type PublishResult,
+} from "./client.ts";
